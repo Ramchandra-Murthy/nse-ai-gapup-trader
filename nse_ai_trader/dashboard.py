@@ -16,6 +16,7 @@ import pandas as pd
 
 from .config import IST, MARKET_CLOSE, MARKET_OPEN
 from .scanner import Scanner
+from .technical_scanner import TechnicalScanner
 from .watchlist import Watchlist
 
 log = logging.getLogger(__name__)
@@ -40,29 +41,33 @@ class DashboardState:
     def __init__(self, cfg, provider, model, universe, now_fn, demo: bool, refresh: int):
         self.cfg, self.provider, self.universe, self.now_fn = cfg, provider, universe, now_fn
         self.scanner = Scanner(provider, model, cfg)
+        self.technical_scanner = TechnicalScanner(provider, cfg.exchange)
         self.watchlist = Watchlist(cfg.watchlist_path)
         self.demo, self.refresh = demo, refresh
         self.lock = threading.Lock()
-        self.payload: dict = {"status": "loading", "rows": [], "watchlist": []}
+        self.payload: dict = {"status": "loading", "rows": [], "watchlist": [], "technical_rows": []}
         self._first = True
 
     def refresh_once(self) -> None:
         now = self.now_fn()
         try:
             scan = self.scanner.scan(self.universe, now=now, refresh=self._first)
+            technical = self.technical_scanner.scan(self.universe, force_history=self._first)
             self._first = False
             self.watchlist = Watchlist(self.cfg.watchlist_path)
             added = self.watchlist.auto_add(scan) if len(scan) else []
             wl = self.watchlist.refresh(self.provider, now.date()) if self.watchlist.items else pd.DataFrame()
             payload = {"status": "ok", "rows": _records(scan), "watchlist": _records(wl),
+                       "technical_rows": _records(technical), "technical_count": len(technical),
                        "auto_added": added, "error": None}
         except Exception as exc:  # keep serving; show the problem on the page
             log.exception("scan failed")
-            payload = {"status": "error", "rows": [], "watchlist": [], "error": f"{type(exc).__name__}: {exc}"}
+            payload = {"status": "error", "rows": [], "watchlist": [], "technical_rows": [],
+                       "technical_count": 0, "error": f"{type(exc).__name__}: {exc}"}
         payload.update(asof=now.strftime("%Y-%m-%d %H:%M:%S IST"), market=market_status(now), demo=self.demo,
                        provider=self.provider.name, symbols=len(self.universe), refresh=self.refresh,
                        model="trained" if self.scanner.model is not None else "none (gap+volume ranking only)",
-                       top_n=self.cfg.top_n)
+                       top_n=self.cfg.top_n, technical_history_refresh_seconds=self.technical_scanner.history_ttl)
         with self.lock:
             self.payload = payload
 
@@ -135,13 +140,13 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 <div id="demo" class="warn" style="display:none">DEMO DATA: fake symbols generated offline. Not a market view.</div>
 <div id="err" class="warn" style="display:none"></div>
 <div class="mut" id="meta"></div>
-<h2>Top gap-ups at the open</h2>
+<h2>Technical market scan</h2>\n<div class="mut" id="techmeta">Technical score is a rules-based composite, not a trained ML prediction. Sector is unclassified where no sector master is available.</div>\n<div class="scroll"><table id="tech"><thead><tr><th class="l">Symbol</th><th>Exchange</th><th class="l">Sector</th><th>Price</th><th>Avg Turnover (₹)</th><th>Trend</th><th>RSI</th><th>MACD</th><th>ATR</th><th>AI Score*</th><th>Confidence</th><th>Risk</th><th>Recommendation</th></tr></thead><tbody></tbody></table></div>\n<h2>AI gap-up scanner (separate model)</h2>
 <div class="scroll"><table id="t"><thead><tr><th>#</th><th class="l">Symbol</th><th>Price</th><th>Gap</th><th>Live vs prev close</th><th>Since open</th><th>AI prob</th><th>Rel. volume</th><th>Flag</th></tr></thead><tbody></tbody></table></div>
 <h2>Watchlist</h2>
 <div class="scroll"><table id="w"><thead><tr><th class="l">Symbol</th><th>Last</th><th>Day</th><th>Since added</th><th class="l">Added</th><th class="l">Why</th></tr></thead><tbody></tbody></table></div>
-<p class="mut">Rank = 50% model probability + 30% gap size + 20% volume. FLAG = probability above threshold and passes the cost check. Research tool, not investment advice; data from Yahoo Finance can be delayed.</p>
+<p class="mut">* AI Score in the technical table is a transparent rules-based technical composite (trend 30, MACD 20, RSI 20, momentum 15, liquidity 15); it is not the trained gap-up model. Confidence is the percentage of four technical checks aligned. Risk uses ATR as a percentage of price. Recommendation thresholds: 80+ STRONG BUY, 65+ BUY, 45+ HOLD, 25+ SELL, below 25 STRONG SELL. Sector remains Unclassified until a reliable sector master is added.\n<br>Rank in the separate gap-up table = 50% model probability + 30% gap size + 20% volume. FLAG = probability above threshold and passes the cost check. Research tool, not investment advice; data from Yahoo Finance can be delayed.</p>
 <script>
-const f=(v,d=2)=>v==null||isNaN(v)?'–':Number(v).toFixed(d);
+const f=(v,d=2)=>v==null||isNaN(v)?'–':Number(v).toFixed(d);\nconst money=v=>v==null||isNaN(v)?'–':Number(v).toLocaleString('en-IN',{maximumFractionDigits:0});
 const pct=v=>v==null||isNaN(v)?'<td>–</td>':`<td class="${v>=0?'up':'dn'}">${v>=0?'+':''}${Number(v).toFixed(2)}%</td>`;
 let DEMO=false;const sym=s=>(DEMO?'DEMO\u00b7':'')+String(s).replace(/\.(NS|BO)$/,'');
 let refresh=60,last=0;
@@ -151,7 +156,7 @@ async function load(){
   document.getElementById('asof').textContent='as of '+d.asof;
   document.getElementById('demo').style.display=d.demo?'block':'none';
   const e=document.getElementById('err');e.style.display=d.error?'block':'none';e.textContent=d.error||'';
-  document.getElementById('meta').textContent=`${d.symbols} symbols · source: ${d.provider} · model: ${d.model} · showing top ${d.top_n}`+(d.status==='loading'?' · first scan loading history, please wait…':'');
+  document.getElementById('techmeta').textContent=`${d.technical_count||0} technical candidates · daily indicators cached for ${Math.round((d.technical_history_refresh_seconds||900)/60)} minutes · live quote refresh follows the ${refresh}s scan`;\n  document.querySelector('#tech tbody').innerHTML=d.technical_rows&&d.technical_rows.length?d.technical_rows.map(r=>`<tr><td class=\"l sym\">${sym(r.Symbol)}</td><td>${r.Exchange}</td><td class=\"l\">${r.Sector}</td><td>${f(r.Price)}</td><td>${money(r['Avg Turnover (₹)'])}</td><td class=\"${r.Trend==='Bullish'?'up':r.Trend==='Bearish'?'dn':''}\">${r.Trend}</td><td>${f(r.RSI)}</td><td>${f(r.MACD)}</td><td>${f(r.ATR)}</td><td>${r['AI Score']}</td><td>${r.Confidence}%</td><td>${r.Risk}</td><td>${r.Recommendation}</td></tr>`).join(''):'<tr><td colspan=\"13\" class=\"l mut\">No technical rows available yet. Check data source and universe.</td></tr>';\n  document.getElementById('meta').textContent=`${d.symbols} symbols · source: ${d.provider} · model: ${d.model} · showing top ${d.top_n}`+(d.status==='loading'?' · first scan loading history, please wait…':'');
   document.querySelector('#t tbody').innerHTML=d.rows.length?d.rows.map(r=>`<tr><td>${r.rank}</td><td class="l sym">${sym(r.symbol)}</td><td>${f(r.price)}</td>${pct(r.gap_pct)}${pct(r.live_pct)}${pct(r.since_open_pct)}<td>${f(r.prob)}</td><td>${f(r.rvol_live)}x</td><td><span class="b ${r.signal?'sig':''}">${r.signal?'SIGNAL':'watch'}</span></td></tr>`).join(''):'<tr><td colspan="9" class="l mut">No candidates yet (market not open, or still loading).</td></tr>';
   document.querySelector('#w tbody').innerHTML=d.watchlist.length?d.watchlist.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${f(r.last)}</td>${pct(r['day_%'])}${pct(r['since_added_%'])}<td class="l">${r.added}</td><td class="l mut">${r.reason}</td></tr>`).join(''):'<tr><td colspan="6" class="l mut">Empty. Flagged signals are added automatically.</td></tr>';
  }catch(x){document.getElementById('err').style.display='block';document.getElementById('err').textContent='Cannot reach the dashboard server: '+x}
