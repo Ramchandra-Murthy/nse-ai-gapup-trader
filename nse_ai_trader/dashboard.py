@@ -50,20 +50,38 @@ class DashboardState:
 
     def refresh_once(self) -> None:
         now = self.now_fn()
+        errors = []
+        scan = pd.DataFrame()
+        technical = pd.DataFrame()
+        wl = pd.DataFrame()
+        added = []
         try:
             scan = self.scanner.scan(self.universe, now=now, refresh=self._first)
+        except Exception as exc:
+            log.exception("gap-up scan failed")
+            errors.append(f"Gap-up scan: {type(exc).__name__}: {exc}")
+        try:
             technical = self.technical_scanner.scan(self.universe, force_history=self._first)
-            self._first = False
+        except Exception as exc:
+            log.exception("technical scan failed")
+            errors.append(f"Technical scan: {type(exc).__name__}: {exc}")
+        self._first = False
+        try:
             self.watchlist = Watchlist(self.cfg.watchlist_path)
             added = self.watchlist.auto_add(scan) if len(scan) else []
             wl = self.watchlist.refresh(self.provider, now.date()) if self.watchlist.items else pd.DataFrame()
-            payload = {"status": "ok", "rows": _records(scan), "watchlist": _records(wl),
-                       "technical_rows": _records(technical), "technical_count": len(technical),
-                       "auto_added": added, "error": None}
-        except Exception as exc:  # keep serving; show the problem on the page
-            log.exception("scan failed")
-            payload = {"status": "error", "rows": [], "watchlist": [], "technical_rows": [],
-                       "technical_count": 0, "error": f"{type(exc).__name__}: {exc}"}
+        except Exception as exc:
+            log.exception("watchlist refresh failed")
+            errors.append(f"Watchlist: {type(exc).__name__}: {exc}")
+        payload = {
+            "status": "error" if errors and technical.empty else "ok",
+            "rows": _records(scan),
+            "watchlist": _records(wl),
+            "technical_rows": _records(technical),
+            "technical_count": len(technical),
+            "auto_added": added,
+            "error": " | ".join(errors) if errors else None,
+        }
         payload.update(asof=now.strftime("%Y-%m-%d %H:%M:%S IST"), market=market_status(now), demo=self.demo,
                        provider=self.provider.name, symbols=len(self.universe), refresh=self.refresh,
                        model="trained" if self.scanner.model is not None else "none (gap+volume ranking only)",
