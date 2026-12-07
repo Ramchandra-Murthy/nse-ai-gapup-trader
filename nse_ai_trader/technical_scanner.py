@@ -130,7 +130,7 @@ class TechnicalScanner:
             )
             rows.append({
                 "Symbol": symbol.removesuffix(".NS").removesuffix(".BO"),
-                "Exchange": "BSE" if symbol.endswith(".BO") else self.exchange,
+                "Exchange": "BSE" if symbol.endswith(".BO") else "NSE",
                 "Sector": "Unclassified",
                 "Price": round(price, 2),
                 "Avg Turnover (₹)": round(avg_turnover, 2),
