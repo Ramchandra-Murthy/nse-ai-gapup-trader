@@ -6,6 +6,7 @@
   backtest                    walk-forward backtest incl. stop/target variant, profit factor, drawdown
   optimize                    two-stage parameter search with a held-out forward test -> data/best_params.json
   dashboard [--port N]        live web dashboard, whole NSE+BSE market, refreshes every 30s (http://localhost:8000)
+  doctor                      check internet access to Yahoo/NSE/BSE, packages, folders (run this first)
   monitor                     live signal precision + retrain triggers
   readiness                   go-live checklist from paper-trading journal (Packt / Bardol thresholds)
   retrain [--force]           retrain if the monitor says the model has degraded
@@ -69,6 +70,7 @@ def main(argv=None) -> None:
     d = sub.add_parser("dashboard"); d.add_argument("--port", type=int, default=8000); d.add_argument("--refresh", type=int, default=30)
     d.add_argument("--hot", type=int, help="top movers re-fetched every cycle (default 250)")
     d.add_argument("--slice", type=int, help="rest of market refreshed in slices of this size (default 500)")
+    sub.add_parser("doctor")
     sub.add_parser("monitor")
     sub.add_parser("readiness")
     rt = sub.add_parser("retrain"); rt.add_argument("--force", action="store_true")
@@ -80,6 +82,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # Yahoo logs one error per renamed/delisted symbol
     cfg = Config(data_dir=Path(args.data_dir), exchange=args.exchange, top_n=args.top)
     if args.params:
         cfg = cfg.with_params(json.loads(Path(args.params).read_text()))
@@ -91,6 +94,8 @@ def main(argv=None) -> None:
             ensure_universe(cfg)
         universe = load_universe(cfg)
     provider = _provider(args)
+    from . import __version__
+    print(f"nse_ai_trader {__version__} | exchange={cfg.exchange} | {len(universe)} symbols in universe")
 
     if args.cmd == "universe":
         if args.fetch:
@@ -101,6 +106,14 @@ def main(argv=None) -> None:
         if len(universe) <= 100:
             print("Only the built-in large-cap fallback is loaded. Run with --fetch on a machine with internet "
                   "access, or save NSE's EQUITY_L.csv as data/EQUITY_L.csv and BSE codes in data/universe_bse.txt.")
+
+    elif args.cmd == "doctor":
+        from .doctor import run as run_doctor
+        results = run_doctor(cfg, universe)
+        for name, ok, detail in results:
+            print(f"[{'OK' if ok else 'PROBLEM'}] {name}: {detail}")
+        print("\nAll good." if all(ok for _, ok, _ in results[:-1]) else
+              "\nFix the PROBLEM lines (top to bottom), then re-run doctor. Send me this output if stuck.")
 
     elif args.cmd == "update":
         hist = Scanner(provider, None, cfg).load_history(universe, datetime.now(IST).date(), refresh=True)

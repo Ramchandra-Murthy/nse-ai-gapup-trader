@@ -20,15 +20,16 @@ import pandas as pd
 from .config import Config
 
 log = logging.getLogger(__name__)
+LAST_ERRORS: dict[str, str] = {}
 
 _NIFTY_50 = """RELIANCE TCS HDFCBANK ICICIBANK INFY BHARTIARTL ITC SBIN LT HINDUNILVR KOTAKBANK AXISBANK
 BAJFINANCE ASIANPAINT MARUTI SUNPHARMA TITAN ULTRACEMCO NESTLEIND WIPRO HCLTECH M&M NTPC POWERGRID
-TATAMOTORS TATASTEEL JSWSTEEL ONGC COALINDIA ADANIENT ADANIPORTS BAJAJFINSV TECHM INDUSINDBK GRASIM
+TMPV TATASTEEL JSWSTEEL ONGC COALINDIA ADANIENT ADANIPORTS BAJAJFINSV TECHM INDUSINDBK GRASIM
 CIPLA DRREDDY EICHERMOT HEROMOTOCO BPCL APOLLOHOSP DIVISLAB BRITANNIA HINDALCO SBILIFE HDFCLIFE
 TRENT SHRIRAMFIN BAJAJ-AUTO ETERNAL""".split()
 
 _NEXT_50 = """ADANIGREEN ADANIPOWER AMBUJACEM BANKBARODA BEL BOSCHLTD CANBK CHOLAFIN DLF DABUR GAIL GODREJCP
-HAVELLS HAL ICICIGI ICICIPRULI INDIGO IOC IRCTC IRFC JINDALSTEL LICI LODHA LTIM MARICO MOTHERSON
+HAVELLS HAL ICICIGI ICICIPRULI INDIGO IOC IRCTC IRFC JINDALSTEL LICI LODHA MARICO MOTHERSON
 NAUKRI PFC PIDILITIND PNB RECLTD SIEMENS SRF TATAPOWER TORNTPHARM TVSMOTOR UNIONBANK VBL VEDL
 ZYDUSLIFE ABB BAJAJHLDNG MAXHEALTH MUTHOOTFIN POLYCAB PERSISTENT JIOFIN DMART CGPOWER TATAELXSI""".split()
 
@@ -101,6 +102,7 @@ def fetch_nse(cfg: Config) -> list[tuple[str, str]]:
     try:
         rows = parse_nse_csv(_get(NSE_URL).text)
     except Exception as exc:
+        LAST_ERRORS["nse"] = f"{type(exc).__name__}: {exc}"
         log.warning("Could not download the NSE list (%s).", exc)
         local = cfg.data_dir / "EQUITY_L.csv"
         if not local.exists():
@@ -113,6 +115,7 @@ def fetch_bse(cfg: Config) -> list[tuple[str, str, str]]:
     try:
         return parse_bse_json(_get(BSE_URL).json())
     except Exception as exc:
+        LAST_ERRORS["bse"] = f"{type(exc).__name__}: {exc}"
         log.warning("Could not download the BSE list (%s). Put BSE scrip codes in data/universe_bse.txt.", exc)
         return []
 
@@ -138,8 +141,13 @@ def ensure_universe(cfg: Config) -> None:
     if not have:
         res = fetch_universe(cfg)
         if not res["nse"]:
-            log.warning("Using the built-in ~100 large-cap fallback list. Run `universe --fetch` on a machine "
-                        "with internet access, or save NSE's EQUITY_L.csv as data/EQUITY_L.csv.")
+            print("\n" + "!" * 78)
+            print("ONLY ~100 LARGE-CAP STOCKS WILL BE SCANNED: the full NSE stock list could not be downloaded.")
+            print(f"  reason: {LAST_ERRORS.get('nse', 'unknown')}")
+            print("  FIX: open https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv in your browser,")
+            print(f"       save it as  {cfg.data_dir.resolve() / 'EQUITY_L.csv'}  and run the command again.")
+            print("  Run `python -m nse_ai_trader doctor` to see exactly what is blocked.")
+            print("!" * 78 + "\n")
         else:
             log.info("Universe downloaded: %s", res)
     elif not (cfg.data_dir / "universe.txt").exists():

@@ -55,6 +55,7 @@ class DashboardState:
         self.cycle = 0
         self.payload: dict = {"status": "loading", "phase": "starting", "all": [], "top": [], "watchlist": []}
         self._base_ready = False
+        self.live_universe: list[str] = []
 
     # ------------------------------------------------------------------ helpers
     def _pick(self) -> tuple[list[str], int]:
@@ -62,10 +63,11 @@ class DashboardState:
         if len(self.full):
             hot = self.full.sort_values("live_pct", ascending=False).index[: self.cfg.hot_size].tolist()
         hot += [s for s in self.watchlist.items if s not in hot]
-        n, k = len(self.universe), self.cfg.slice_size
+        uni = self.live_universe or self.universe
+        n, k = len(uni), self.cfg.slice_size
         idx = [(self.ptr + i) % n for i in range(min(k, n))]
         self.ptr = (self.ptr + k) % n
-        rot = [self.universe[i] for i in idx]
+        rot = [uni[i] for i in idx]
         seen, out = set(), []
         for s in hot + rot:
             if s not in seen:
@@ -90,6 +92,11 @@ class DashboardState:
                 self._set(status="loading", phase="downloading price history (first run only - can take 10-30 min "
                           "for the whole market; cached afterwards)")
             base = self.scanner.base(self.universe, now.date())
+            if not self._base_ready:
+                self.live_universe = [s for s in self.universe if s in base.index]
+                dead = len(self.universe) - len(self.live_universe)
+                print(f"Universe: {len(self.universe)} symbols, {len(self.live_universe)} with usable history"
+                      + (f"; {dead} skipped (renamed, delisted, or too new) and will not be retried" if dead else ""))
             self._base_ready = True
             self._set(phase="fetching live prices")
             syms, n_hot = self._pick()

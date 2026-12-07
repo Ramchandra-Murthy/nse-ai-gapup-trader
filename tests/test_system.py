@@ -264,6 +264,28 @@ class T(unittest.TestCase):
         self.assertEqual(len(sc.load_history(SYMS[:10], MONDAY)), 10)
         self.assertEqual(len(sc.load_history(SYMS[:25], MONDAY)), 25)    # bigger universe must not reuse the old cache
 
+    def test_dead_symbols_are_skipped_not_retried(self):
+        from nse_ai_trader.dashboard import DashboardState
+
+        class P(SyntheticProvider):
+            asked: list = []
+            def daily(self, symbols, days=None):
+                return super().daily([s for s in symbols if not s.startswith("DEAD")], days)
+            def today_bar(self, symbols, today=None):
+                P.asked += list(symbols)
+                return super().today_bar([s for s in symbols if not s.startswith("DEAD")], today)
+
+        uni = SYMS[:20] + ["DEAD1.NS", "DEAD2.NS"]          # e.g. renamed / delisted tickers
+        cfg = Config(data_dir=Path(self.tmp.name) / "dead", min_avg_turnover_cr=0.0, min_price=1.0)
+        fixed = datetime.combine(MONDAY, time(9, 20), tzinfo=IST)
+        st = DashboardState(cfg, P(asof=MONDAY), self.model, uni, lambda: fixed, demo=True, refresh=30)
+        st.refresh_once(); st.refresh_once()
+        snap = st.snapshot()
+        self.assertEqual(snap["status"], "ok")
+        self.assertEqual(snap["no_history"], 2)
+        self.assertFalse(any(s.startswith("DEAD") for s in P.asked))   # never asked Yahoo for them
+        self.assertEqual(len(snap["all"]), 20)
+
 
 if __name__ == "__main__":
     unittest.main()
