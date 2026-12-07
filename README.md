@@ -45,7 +45,8 @@ yfinance daily history ─► features (known at 09:15 only) ─► HistGradient
 | `costmodel.py` | pre-trade cost veto in units of risk (R) |
 | `metrics.py` | classifier stats, performance, Bardol scorecard, paper-trade report |
 | `ranking.py` | the single ranking function used by both live scan and backtest |
-| `dashboard.py` | live browser dashboard: technical market table, separate top-gap-ups table, watchlist, market status |\n| `technical_scanner.py` | broad technical table: price, turnover, trend, RSI, MACD, ATR, composite score, confidence, risk, recommendation |
+| `dashboard.py` | live browser dashboard: technical market table, separate top-gap-ups table, watchlist, market status |
+| `technical_scanner.py` | broad technical table: price, turnover, trend, RSI, MACD, ATR, composite score, confidence, risk, recommendation |
 | `scanner.py` | 09:15 scan -> top-N table, saved to `data/scans/` |
 | `watchlist.py` | persistent JSON watchlist, auto-add of AI signals, live refresh |
 | `risk.py`, `broker.py`, `engine.py` | sizing, Indian cost model, paper broker, daily loop |
