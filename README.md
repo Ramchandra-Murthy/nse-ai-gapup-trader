@@ -18,6 +18,7 @@ python -m nse_ai_trader monitor               # live signal precision + retrain 
 python -m nse_ai_trader retrain [--force]     # retrain only when the monitor says the model degraded
 python -m nse_ai_trader readiness             # go-live checklist from your paper-trading journal
 python -m nse_ai_trader scan                  # run at ~09:16 IST on a trading day -> top 20
+python -m nse_ai_trader dashboard             # LIVE page at http://localhost:8000, re-scans every 60s (use --synthetic for a demo)
 python -m nse_ai_trader watch list|refresh|add TCS|remove TCS
 python -m nse_ai_trader run                   # full paper-trading day (start before 09:15)
 python -m nse_ai_trader --exchange BOTH scan  # NSE + extra BSE names from data/bse_extra.txt
@@ -44,6 +45,7 @@ yfinance daily history ─► features (known at 09:15 only) ─► HistGradient
 | `costmodel.py` | pre-trade cost veto in units of risk (R) |
 | `metrics.py` | classifier stats, performance, Bardol scorecard, paper-trade report |
 | `ranking.py` | the single ranking function used by both live scan and backtest |
+| `dashboard.py` | live browser dashboard (stdlib server, no extra dependencies): top-20, watchlist, market status |
 | `scanner.py` | 09:15 scan -> top-N table, saved to `data/scans/` |
 | `watchlist.py` | persistent JSON watchlist, auto-add of AI signals, live refresh |
 | `risk.py`, `broker.py`, `engine.py` | sizing, Indian cost model, paper broker, daily loop |

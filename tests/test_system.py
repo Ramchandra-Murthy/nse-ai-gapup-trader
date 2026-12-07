@@ -184,6 +184,29 @@ class T(unittest.TestCase):
         checks = readiness(cfg, "synthetic")
         self.assertFalse(all(ok for _, ok, _ in checks))       # no journal -> not ready
 
+    def test_dashboard_payload_and_server(self):
+        import json as _json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from nse_ai_trader.dashboard import DashboardState, _handler, PAGE
+        cfg = Config(data_dir=Path(self.tmp.name) / "dash", min_avg_turnover_cr=0.0, min_price=1.0)
+        fixed = datetime.combine(MONDAY, time(9, 20), tzinfo=IST)
+        st = DashboardState(cfg, self.prov, self.model, SYMS, lambda: fixed, demo=True, refresh=30)
+        st.refresh_once()
+        snap = st.snapshot()
+        self.assertEqual(snap["status"], "ok")
+        self.assertTrue(snap["demo"])
+        self.assertLessEqual(len(snap["rows"]), 20)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _handler(st))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            api = _json.loads(urllib.request.urlopen(base + "/api/scan", timeout=5).read())
+            self.assertEqual(len(api["rows"]), len(snap["rows"]))
+            self.assertIn("AI Gap-up Scanner", urllib.request.urlopen(base + "/", timeout=5).read().decode())
+        finally:
+            srv.shutdown(); srv.server_close()
+        self.assertIn("DEMO", PAGE)
+
 
 if __name__ == "__main__":
     unittest.main()

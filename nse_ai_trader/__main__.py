@@ -5,6 +5,7 @@
   train                       fit the AI model on daily history, save to data/model.joblib
   backtest                    walk-forward backtest incl. stop/target variant, profit factor, drawdown
   optimize                    two-stage parameter search with a held-out forward test -> data/best_params.json
+  dashboard [--port N]        live web dashboard at http://localhost:8000 (re-scans every 60s)
   monitor                     live signal precision + retrain triggers
   readiness                   go-live checklist from paper-trading journal (Packt / Bardol thresholds)
   retrain [--force]           retrain if the monitor says the model has degraded
@@ -63,6 +64,7 @@ def main(argv=None) -> None:
     sub.add_parser("update")
     sub.add_parser("train")
     sub.add_parser("optimize")
+    d = sub.add_parser("dashboard"); d.add_argument("--port", type=int, default=8000); d.add_argument("--refresh", type=int, default=60)
     sub.add_parser("monitor")
     sub.add_parser("readiness")
     rt = sub.add_parser("retrain"); rt.add_argument("--force", action="store_true")
@@ -121,6 +123,15 @@ def main(argv=None) -> None:
 
     elif args.cmd == "monitor":
         print(live_signal_stats(cfg, provider.name)); print(should_retrain(cfg, provider.name))
+
+    elif args.cmd == "dashboard":
+        from .dashboard import DashboardState, serve
+        model = GapModel.load(cfg.model_path)
+        if model is None:
+            print("No trained model yet (run `train`) - dashboard will rank by gap + volume only.")
+        fixed = _now(args, provider)
+        now_fn = (lambda: fixed) if args.synthetic else (lambda: datetime.now(IST))
+        serve(DashboardState(cfg, provider, model, universe, now_fn, args.synthetic, args.refresh), port=args.port)
 
     elif args.cmd == "readiness":
         checks = readiness(cfg, provider.name)
