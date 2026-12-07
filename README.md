@@ -18,7 +18,7 @@ python -m nse_ai_trader monitor               # live signal precision + retrain 
 python -m nse_ai_trader retrain [--force]     # retrain only when the monitor says the model degraded
 python -m nse_ai_trader readiness             # go-live checklist from your paper-trading journal
 python -m nse_ai_trader scan                  # run at ~09:16 IST on a trading day -> top 20
-python -m nse_ai_trader dashboard             # LIVE page at http://localhost:8000, re-scans every 60s (use --synthetic for a demo)
+python -m nse_ai_trader dashboard             # LIVE technical table + separate gap-up scanner at http://localhost:8000 (60s scan)
 python -m nse_ai_trader watch list|refresh|add TCS|remove TCS
 python -m nse_ai_trader run                   # full paper-trading day (start before 09:15)
 python -m nse_ai_trader --exchange BOTH scan  # NSE + extra BSE names from data/bse_extra.txt
@@ -45,7 +45,7 @@ yfinance daily history ─► features (known at 09:15 only) ─► HistGradient
 | `costmodel.py` | pre-trade cost veto in units of risk (R) |
 | `metrics.py` | classifier stats, performance, Bardol scorecard, paper-trade report |
 | `ranking.py` | the single ranking function used by both live scan and backtest |
-| `dashboard.py` | live browser dashboard (stdlib server, no extra dependencies): top-20, watchlist, market status |
+| `dashboard.py` | live browser dashboard: technical market table, separate top-gap-ups table, watchlist, market status |\n| `technical_scanner.py` | broad technical table: price, turnover, trend, RSI, MACD, ATR, composite score, confidence, risk, recommendation |
 | `scanner.py` | 09:15 scan -> top-N table, saved to `data/scans/` |
 | `watchlist.py` | persistent JSON watchlist, auto-add of AI signals, live refresh |
 | `risk.py`, `broker.py`, `engine.py` | sizing, Indian cost model, paper broker, daily loop |
@@ -109,3 +109,16 @@ Workflow: backtest -> paper trade -> (only then) live.
 * Shorting gap-downs: mirror `levels()` and the entry rule (MIS shorts).
 * Better edge: add sector/index gap, pre-open (09:00-09:08) auction data, news/earnings flags, FII/DII data.
 * Scheduling: cron `10 9 * * 1-5 cd /path && python -m nse_ai_trader run` (set TZ=Asia/Kolkata).
+
+## Technical market table
+
+The dashboard now shows a separate technical market table using the same configured universe as the gap-up scanner. To widen the default ~100-name universe to the Nifty 500, run this once before starting the dashboard:
+
+```bash
+python -m nse_ai_trader universe --fetch
+python -m nse_ai_trader dashboard --refresh 60
+```
+
+The technical table follows the dashboard scan interval (default 60 seconds). The browser refreshes the displayed API snapshot every 15 seconds; that browser poll does not start another market-data scan. Daily indicator history is cached in memory for 15 minutes, while intraday quotes are requested on each scan. Yahoo Finance availability, rate limits and exchange delays can affect actual freshness.
+
+**Score semantics:** the technical table's `AI Score` is a documented rules-based composite, not a trained AI/ML probability: trend (30), MACD (20), RSI (20), momentum (15), and average traded value/liquidity (15). Confidence is the share of four technical checks aligned. Risk is based on ATR as a percentage of price. Recommendations use fixed score bands. The separate gap-up table continues to use the trained gap-hold model when available. Sector is shown as `Unclassified` until a reliable sector master is integrated; no sector is guessed. These outputs are research signals, not investment advice.
