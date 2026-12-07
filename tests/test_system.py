@@ -197,6 +197,8 @@ class T(unittest.TestCase):
         self.assertTrue(snap["demo"])
         self.assertLessEqual(len(snap["top"]), 20)
         self.assertGreater(len(snap["all"]), 20)           # every stock is listed, not just the top 20
+        self.assertGreater(snap["recorded_today"], 0)      # market open -> prices were recorded
+        self.assertIn("quality", snap)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _handler(st))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
@@ -285,6 +287,48 @@ class T(unittest.TestCase):
         self.assertEqual(snap["no_history"], 2)
         self.assertFalse(any(s.startswith("DEAD") for s in P.asked))   # never asked Yahoo for them
         self.assertEqual(len(snap["all"]), 20)
+
+
+    def test_recorder_and_study(self):
+        from nse_ai_trader.recorder import SnapshotRecorder
+        from nse_ai_trader.snapshot_study import load_snapshots, study
+        cfg = Config(data_dir=Path(self.tmp.name) / "snap", min_price=1.0)
+        rec = SnapshotRecorder(cfg)
+        day = datetime(2026, 3, 2, tzinfo=IST)
+        def rows(px_a, px_b):   # A gaps up and holds; B gaps up and fails
+            return pd.DataFrame({"open": [102.0, 102.0], "high": [px_a, px_b], "low": [101.0, 99.0],
+                                 "last": [px_a, px_b], "volume": [1e6, 1e6], "prev_close": [100.0, 100.0],
+                                 "prob": [0.6, 0.4]}, index=["A.NS", "B.NS"])
+        for d in (day, day + timedelta(days=1)):
+            self.assertEqual(rec.write(d.replace(hour=9, minute=30), rows(103, 101)), 2)
+            self.assertEqual(rec.write(d.replace(hour=15, minute=15), rows(106, 99)), 2)
+        self.assertEqual(rec.write(day, pd.DataFrame()), 0)
+        s = rec.summary()
+        self.assertEqual(len(s), 2)
+        snaps = load_snapshots(cfg)
+        self.assertEqual(len(snaps), 8)
+        res, perf = study(snaps, cfg, "09:30", "15:15", 0.5, 10)
+        self.assertEqual(perf["holding_above_open"]["trades"], 2)       # only A holds above open, 2 days
+        self.assertGreater(res["holding_above_open"].iloc[0], 0)         # A rose 103 -> 106
+        self.assertGreater(res["failing_short"].iloc[0], 0)              # B fell 101 -> 99: short wins
+        self.assertEqual(perf["holding_ai"]["trades"], 2)
+
+    def test_hit_rate_counts_active_days_only(self):
+        r = pd.Series([0.01, 0.0, 0.0, -0.01, 0.0, 0.02])
+        p = performance(r)
+        self.assertAlmostEqual(p["hit_rate_%"], 200 / 3, places=4)       # 2 of 3 trading days
+        self.assertEqual(p["active_days"], 3)
+        self.assertAlmostEqual(p["exposure_%"], 50.0)
+
+    def test_model_quality_labels(self):
+        from nse_ai_trader.dashboard import model_quality
+        class M: pass
+        self.assertEqual(model_quality(None)["level"], "none")
+        m = M(); m.holdout = {"auc": 0.536, "avg_ret_top_by_prob_%": -0.14, "avg_ret_all_gapups_%": -0.05}
+        q = model_quality(m); self.assertEqual(q["level"], "weak"); self.assertIn("WEAK", q["text"])
+        m.holdout["auc"] = 0.58; self.assertEqual(model_quality(m)["level"], "modest")
+        m.holdout["auc"] = 0.65; self.assertEqual(model_quality(m)["level"], "decent")
+        self.assertEqual(model_quality(M())["level"], "unverified")
 
 
 if __name__ == "__main__":

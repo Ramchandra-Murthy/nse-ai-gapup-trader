@@ -6,6 +6,8 @@
   backtest                    walk-forward backtest incl. stop/target variant, profit factor, drawdown
   optimize                    two-stage parameter search with a held-out forward test -> data/best_params.json
   dashboard [--port N]        live web dashboard, whole NSE+BSE market, refreshes every 30s (http://localhost:8000)
+  snapshots                   what the dashboard has recorded so far (data/snapshots)
+  study [--entry 09:30]       test 'wait, then buy gap-ups that hold above the open' etc. on your recorded data
   doctor                      check internet access to Yahoo/NSE/BSE, packages, folders (run this first)
   monitor                     live signal precision + retrain triggers
   readiness                   go-live checklist from paper-trading journal (Packt / Bardol thresholds)
@@ -71,6 +73,9 @@ def main(argv=None) -> None:
     d.add_argument("--hot", type=int, help="top movers re-fetched every cycle (default 250)")
     d.add_argument("--slice", type=int, help="rest of market refreshed in slices of this size (default 500)")
     sub.add_parser("doctor")
+    sub.add_parser("snapshots")
+    st = sub.add_parser("study"); st.add_argument("--entry", default="09:30"); st.add_argument("--exit", default="15:15")
+    st.add_argument("--min-gap", type=float, default=0.5); st.add_argument("--top-n", type=int, default=10)
     sub.add_parser("monitor")
     sub.add_parser("readiness")
     rt = sub.add_parser("retrain"); rt.add_argument("--force", action="store_true")
@@ -107,6 +112,26 @@ def main(argv=None) -> None:
             print("Only the built-in large-cap fallback is loaded. Run with --fetch on a machine with internet "
                   "access, or save NSE's EQUITY_L.csv as data/EQUITY_L.csv and BSE codes in data/universe_bse.txt.")
 
+    elif args.cmd == "snapshots":
+        from .recorder import SnapshotRecorder
+        s = SnapshotRecorder(cfg).summary()
+        print(s.to_string(index=False) if len(s) else
+              "Nothing recorded yet. Run the dashboard while the market is open (9:15-15:30 IST); it records automatically.")
+
+    elif args.cmd == "study":
+        from .snapshot_study import load_snapshots, study
+        snaps = load_snapshots(cfg)
+        if snaps.empty:
+            print("No snapshots yet. Run the dashboard during market hours first (python -m nse_ai_trader dashboard).")
+        else:
+            res, rows = study(snaps, cfg, args.entry, args.exit, args.min_gap, args.top_n)
+            print(pd.DataFrame(rows).T[["trades", "active_days", "avg_daily_% (expectancy)", "hit_rate_%",
+                                          "profit_factor", "total_return_%", "t_stat"]].to_string())
+            n = res.shape[0]
+            print(f"\n{n} recorded trading day(s). " + ("Fewer than 20 days: treat every number as anecdotal."
+                  if n < 20 else "Look for t_stat above 2 AND a positive result in both halves of the period."))
+            res.to_csv(cfg.data_dir / "study_daily.csv")
+
     elif args.cmd == "doctor":
         from .doctor import run as run_doctor
         results = run_doctor(cfg, universe)
@@ -128,7 +153,9 @@ def main(argv=None) -> None:
         print("Hold-out evaluation (chronological, last 20%):")
         for k, v in rep.items():
             print(f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
-        GapModel().fit(panel).save(cfg.model_path)
+        final = GapModel().fit(panel)
+        final.holdout = {k: rep[k] for k in ("auc", "avg_ret_top_by_prob_%", "avg_ret_all_gapups_%", "test_start")}
+        final.save(cfg.model_path)
         print(f"Saved {cfg.model_path}")
 
     elif args.cmd == "backtest":

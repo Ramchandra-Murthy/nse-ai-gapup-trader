@@ -115,6 +115,23 @@ HFT titles. Treat this table as what I verified, not a full digest of your libra
 
 Workflow: backtest -> paper trade -> (only then) live.
 
+## Build your own intraday history, then test ideas on it
+
+Yahoo only keeps about a week of 1-minute data, so the dashboard **records every price it fetches while the market is
+open** (`data/snapshots/snap_<date>.csv.gz`, roughly 5-10 MB a day; switch off with `record_snapshots=False`).
+
+```
+python -m nse_ai_trader snapshots          # what has been recorded so far
+python -m nse_ai_trader study              # wait until 09:30, then test: buy gap-ups holding above the open,
+                                           # top-10 of those, AI-filtered, and shorting gap-ups that fail
+python -m nse_ai_trader study --entry 09:45 --min-gap 1.0
+```
+Results are net of costs. With fewer than ~20 recorded days treat them as anecdotes; look for a t-stat above 2.
+
+The dashboard also shows a **model quality** banner built from the hold-out AUC saved by `train`
+(under 0.55 = WEAK: use the page as a screener, not as a signal). In `backtest`, `hit_rate_%` now counts only
+days on which a trade happened; `active_days` and `exposure_%` show how often the strategy trades at all.
+
 ## Read this before trusting any number
 
 * **Gap-ups are not free money.** Many fade after the open. The model's job is to separate the ones that

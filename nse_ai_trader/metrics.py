@@ -38,7 +38,9 @@ def performance(r: pd.Series, periods: int = 252) -> dict:
             "total_return_%": total * 100,
             "annualised_%": ((1 + total) ** (periods / len(r)) - 1) * 100 if total > -1 else -100.0,
             "avg_daily_% (expectancy)": r.mean() * 100,
-            "hit_rate_%": (r > 0).mean() * 100,
+            "hit_rate_%": (r[r != 0] > 0).mean() * 100 if (r != 0).any() else float("nan"),   # days WITH trades only
+            "active_days": int((r != 0).sum()),
+            "exposure_%": (r != 0).mean() * 100,
             "profit_factor": float(pf),
             "sharpe": float(r.mean() / r.std() * np.sqrt(periods)) if r.std() > 0 else float("nan"),
             "max_drawdown_%": dd * 100,
@@ -57,8 +59,8 @@ def _grade(v: float, good: float, ok: float, higher_better: bool = True,
 
 def scorecard(p: dict) -> pd.DataFrame:
     """Grade a performance dict against the rating thresholds in Bardol, ch.3 (annualised return, Sharpe,
-    Calmar, max drawdown, t-stat, win rate, profit factor). Note: a strategy with a 2R target can be healthy
-    with a win rate below 50% - read win rate together with profit factor."""
+    Calmar, max drawdown, t-stat, win rate, profit factor). Win rate counts only days with trades; a strategy
+    with a 2R target can be healthy below 50% - read it together with profit factor and active_days."""
     if not p:
         return pd.DataFrame()
     rows = [("annualised_%", p["annualised_%"], _grade(p["annualised_%"], 10, 5)),

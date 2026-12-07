@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pandas as pd
 
 from .config import IST, MARKET_CLOSE, MARKET_OPEN
+from .recorder import SnapshotRecorder
 from .scanner import Scanner
 from .watchlist import Watchlist
 
@@ -31,6 +32,24 @@ def market_status(now: datetime) -> str:
     if t <= MARKET_CLOSE:
         return "open"
     return "closed"
+
+
+def model_quality(model) -> dict:
+    """Plain-language label so nobody over-trusts the AI column. Uses the hold-out numbers saved by `train`."""
+    if model is None:
+        return {"level": "none", "text": "No model trained: the AI probability column is empty (run train)."}
+    h = getattr(model, "holdout", None) or {}
+    auc = h.get("auc")
+    if auc is None or auc != auc:
+        return {"level": "unverified", "text": "AI model quality is unverified: re-run train to measure it."}
+    level = "weak" if auc < 0.55 else "modest" if auc < 0.60 else "decent"
+    top, allg = h.get("avg_ret_top_by_prob_%"), h.get("avg_ret_all_gapups_%")
+    extra = (f" Its top-ranked gap-ups returned {top:+.2f}% open-to-close vs {allg:+.2f}% for all gap-ups."
+             if top is not None and allg is not None else "")
+    tail = (" Do not trade on the AI column; use this page as a screener." if level == "weak"
+            else " Confirm with `backtest` before relying on it.")
+    return {"level": level, "auc": round(float(auc), 3),
+            "text": f"AI model quality: {level.upper()} (hold-out AUC {auc:.2f}; 0.50 = coin flip).{extra}{tail}"}
 
 
 def _records(df: pd.DataFrame) -> list[dict]:
@@ -56,6 +75,8 @@ class DashboardState:
         self.payload: dict = {"status": "loading", "phase": "starting", "all": [], "top": [], "watchlist": []}
         self._base_ready = False
         self.live_universe: list[str] = []
+        self.recorder = SnapshotRecorder(cfg)
+        self.recorded_today = 0
 
     # ------------------------------------------------------------------ helpers
     def _pick(self) -> tuple[list[str], int]:
@@ -104,6 +125,9 @@ class DashboardState:
             self.cur = pd.concat([self.cur.drop(index=new.index.intersection(self.cur.index)), new])
             self.full = self.scanner.evaluate(base, self.cur, now)
             top = self.scanner.rank(self.full)
+            if self.cfg.record_snapshots and market_status(now) == "open" and len(new):
+                fresh = self.full.loc[self.full.index.intersection(new.index)]
+                self.recorded_today += self.recorder.write(now, fresh)
             self.watchlist = Watchlist(self.cfg.watchlist_path)
             added = self.watchlist.auto_add(top) if len(top) else []
             wl = self.watchlist.refresh_from(self.full) if self.watchlist.items else pd.DataFrame()
@@ -119,7 +143,8 @@ class DashboardState:
             payload = {"status": "ok", "phase": "", "error": None, "all": _clean(rows), "top": _records(top),
                        "watchlist": _records(wl), "auto_added": added, "loaded": int(len(self.full)),
                        "no_history": int(len(self.universe) - len(base)),
-                       "hot": n_hot, "fetched": len(syms)}
+                       "hot": n_hot, "fetched": len(syms),
+                       "recorded_today": self.recorded_today}
         except Exception as exc:  # keep serving; show the problem on the page
             log.exception("scan failed")
             payload = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
@@ -128,7 +153,7 @@ class DashboardState:
                        provider=self.provider.name, symbols=len(self.universe), refresh=self.refresh,
                        cycle=self.cycle, cycle_s=round(time.time() - t0, 1),
                        model="trained" if self.scanner.model is not None else "none (gap+volume ranking only)",
-                       top_n=self.cfg.top_n)
+                       top_n=self.cfg.top_n, quality=model_quality(self.scanner.model))
         self._set(**payload)
 
     def loop(self, stop: threading.Event) -> None:
@@ -218,6 +243,7 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 <div id="demo" class="warn" style="display:none">DEMO DATA: fake prices generated offline for symbols marked DEMO. Not a market view.</div>
 <div id="err" class="warn" style="display:none"></div>
 <div id="load" class="warn" style="display:none"></div>
+<div id="mq" class="warn" style="display:none"></div>
 <div class="mut" id="meta"></div>
 
 <h2>AI top picks <span class="mut">(liquid stocks only: price above Rs 20 and enough turnover; ranked by model probability, gap and volume)</span></h2>
@@ -263,7 +289,8 @@ async function load(){
    $('asof').textContent='as of '+d.asof;$('demo').style.display=d.demo?'block':'none';
    $('err').style.display=d.error?'block':'none';$('err').textContent=d.error||'';
    $('load').style.display=d.status==='loading'?'block':'none';$('load').textContent=d.phase||'';
-   $('meta').textContent=`${d.symbols} symbols (NSE+BSE) · live data for ${d.loaded??0}${d.no_history?` (${d.no_history} skipped: under 80 days of history)`:''} · source: ${d.provider} · model: ${d.model} · cycle ${d.cycle} took ${d.cycle_s}s (re-fetched ${d.fetched??0}: ${d.hot??0} top movers + rotating slice)`;
+   const q=d.quality||{};$('mq').style.display=q.text?'block':'none';$('mq').textContent=q.text||'';
+   $('meta').textContent=`${d.symbols} symbols (NSE+BSE) · live data for ${d.loaded??0}${d.no_history?` (${d.no_history} skipped: under 80 days of history)`:''} · source: ${d.provider} · model: ${d.model} · recording ${d.recorded_today??0} price points today · cycle ${d.cycle} took ${d.cycle_s}s (re-fetched ${d.fetched??0}: ${d.hot??0} top movers + rotating slice)`;
    $('t').querySelector('tbody').innerHTML=(d.top||[]).length?d.top.map(r=>`<tr><td>${r.rank}</td><td class="l sym">${sym(r.symbol)}</td><td>${f(r.price)}</td>${pct(r.gap_pct)}${pct(r.live_pct)}${pct(r.since_open_pct)}<td>${f(r.prob)}</td><td>${f(r.rvol_live)}x</td><td><span class="b ${r.signal?'sig':''}">${r.signal?'SIGNAL':'watch'}</span></td></tr>`).join(''):'<tr><td colspan="9" class="l mut">No candidates yet (market not open, or still loading).</td></tr>';
    $('wl').querySelector('tbody').innerHTML=(d.watchlist||[]).length?d.watchlist.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${f(r.last)}</td>${pct(r['day_%'])}${pct(r['since_added_%'])}<td class="l">${r.added}</td><td class="l mut">${r.reason}</td></tr>`).join(''):'<tr><td colspan="6" class="l mut">Empty. Flagged signals are added automatically.</td></tr>';
    renderAll();}

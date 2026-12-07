@@ -37,6 +37,8 @@ class Config:
     slice_size: int = 500            # rest of the market is refreshed in rotating slices of this size
     train_symbols: int = 500         # model trains on the N most liquid stocks (0 = all); scanning covers everything
 
+    record_snapshots: bool = True    # dashboard saves every fetched price while the market is open (data/snapshots/)
+
     # --- risk / execution (paper) ---------------------------------------
     capital: float = 1_000_000.0
     risk_per_trade: float = 0.005    # 0.5% of equity risked per position
