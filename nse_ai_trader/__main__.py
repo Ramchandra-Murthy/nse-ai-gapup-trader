@@ -5,11 +5,11 @@
   train                       fit the AI model on daily history, save to data/model.joblib
   backtest                    walk-forward backtest incl. stop/target variant, profit factor, drawdown
   optimize                    two-stage parameter search with a held-out forward test -> data/best_params.json
-  dashboard [--port N]        live web dashboard at http://localhost:8000 (re-scans every 60s)
+  dashboard [--port N]        live web dashboard, whole NSE+BSE market, refreshes every 30s (http://localhost:8000)
   monitor                     live signal precision + retrain triggers
   readiness                   go-live checklist from paper-trading journal (Packt / Bardol thresholds)
   retrain [--force]           retrain if the monitor says the model has degraded
-  scan                        top-N gap-up stocks right now (run just after 09:15 IST)
+  scan [--all]                top-N AI picks right now (--all prints every stock, biggest gain first)
   watch add SYM|remove SYM|list|refresh
   run                         full paper-trading day (waits for 09:15, scans, trades, squares off)
 """
@@ -28,13 +28,13 @@ from .broker import PaperBroker
 from .config import IST, Config
 from .data import SyntheticProvider, YFinanceProvider
 from .engine import Engine
-from .features import build_panel
+from .features import build_panel, liquid_subset
 from .model import GapModel
 from .metrics import scorecard
 from .monitor import live_signal_stats, readiness, retrain, should_retrain
 from .optimize import optimize
 from .scanner import Scanner
-from .universe import fetch_nifty500, load_universe
+from .universe import ensure_universe, fetch_universe, load_meta, load_universe
 from .watchlist import Watchlist
 
 pd.set_option("display.width", 200)
@@ -55,7 +55,9 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="nse_ai_trader", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--synthetic", action="store_true", help="use fake data (offline demo)")
-    ap.add_argument("--exchange", default="NSE", choices=["NSE", "BSE", "BOTH"])
+    ap.add_argument("--exchange", default="BOTH", choices=["NSE", "BSE", "BOTH"],
+                    help="BOTH = all NSE stocks + BSE-only stocks (default)")
+    ap.add_argument("--demo-size", type=int, default=0, help="with --synthetic: number of fake symbols (e.g. 3000)")
     ap.add_argument("--data-dir", default="data")
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--params", help="JSON file of Config overrides, e.g. data/best_params.json")
@@ -64,12 +66,14 @@ def main(argv=None) -> None:
     sub.add_parser("update")
     sub.add_parser("train")
     sub.add_parser("optimize")
-    d = sub.add_parser("dashboard"); d.add_argument("--port", type=int, default=8000); d.add_argument("--refresh", type=int, default=60)
+    d = sub.add_parser("dashboard"); d.add_argument("--port", type=int, default=8000); d.add_argument("--refresh", type=int, default=30)
+    d.add_argument("--hot", type=int, help="top movers re-fetched every cycle (default 250)")
+    d.add_argument("--slice", type=int, help="rest of market refreshed in slices of this size (default 500)")
     sub.add_parser("monitor")
     sub.add_parser("readiness")
     rt = sub.add_parser("retrain"); rt.add_argument("--force", action="store_true")
     sub.add_parser("backtest")
-    sub.add_parser("scan")
+    sc = sub.add_parser("scan"); sc.add_argument("--all", action="store_true")
     w = sub.add_parser("watch"); w.add_argument("action", choices=["add", "remove", "list", "refresh"])
     w.add_argument("symbol", nargs="?")
     sub.add_parser("run")
@@ -80,14 +84,23 @@ def main(argv=None) -> None:
     if args.params:
         cfg = cfg.with_params(json.loads(Path(args.params).read_text()))
     cfg.ensure_dirs()
-    universe = load_universe(cfg)
+    if args.synthetic and args.demo_size > 0:
+        universe = [f"DEMO{i:04d}.{'NS' if i % 2 == 0 else 'BO'}" for i in range(args.demo_size)]
+    else:
+        if not args.synthetic and args.cmd != "universe":
+            ensure_universe(cfg)
+        universe = load_universe(cfg)
     provider = _provider(args)
 
     if args.cmd == "universe":
         if args.fetch:
-            print(f"Fetched {len(fetch_nifty500(cfg))} Nifty 500 symbols")
+            print("Downloaded:", fetch_universe(cfg))
             universe = load_universe(cfg)
-        print(f"{len(universe)} symbols, e.g. {universe[:8]}")
+        n_bse = sum(s.endswith(".BO") for s in universe)
+        print(f"{len(universe)} symbols ({len(universe) - n_bse} NSE, {n_bse} BSE-only), e.g. {universe[:8]}")
+        if len(universe) <= 100:
+            print("Only the built-in large-cap fallback is loaded. Run with --fetch on a machine with internet "
+                  "access, or save NSE's EQUITY_L.csv as data/EQUITY_L.csv and BSE codes in data/universe_bse.txt.")
 
     elif args.cmd == "update":
         hist = Scanner(provider, None, cfg).load_history(universe, datetime.now(IST).date(), refresh=True)
@@ -95,6 +108,8 @@ def main(argv=None) -> None:
 
     elif args.cmd == "train":
         hist = Scanner(provider, None, cfg).load_history(universe, datetime.now(IST).date(), refresh=True)
+        hist = liquid_subset(hist, cfg.train_symbols)
+        print(f"Training on the {len(hist)} most liquid stocks (scanning covers the whole market).")
         panel = build_panel(hist)
         rep = GapModel().evaluate(panel)
         print("Hold-out evaluation (chronological, last 20%):")
@@ -105,7 +120,7 @@ def main(argv=None) -> None:
 
     elif args.cmd == "backtest":
         hist = Scanner(provider, None, cfg).load_history(universe, datetime.now(IST).date())
-        res, summary = walk_forward(build_panel(hist), cfg)
+        res, summary = walk_forward(build_panel(liquid_subset(hist, cfg.train_symbols)), cfg)
         print(pd.DataFrame(summary).T.to_string())
         print(f"\nBracket trades/day (avg): {res['n_bracket_trades'].mean():.2f}")
         print("\nScorecard for ai_signals_bracket (Bardol thresholds):")
@@ -114,7 +129,7 @@ def main(argv=None) -> None:
 
     elif args.cmd == "optimize":
         hist = Scanner(provider, None, cfg).load_history(universe, datetime.now(IST).date())
-        out = optimize(build_panel(hist), cfg)
+        out = optimize(build_panel(liquid_subset(hist, cfg.train_symbols)), cfg)
         for k in ("default_in_sample", "best_in_sample", "default_forward_test", "best_forward_test"):
             print(f"\n{k}:"); print(pd.Series(out[k]).to_string())
         (cfg.data_dir / "best_params.json").write_text(json.dumps(out["best_params"], indent=2))
@@ -131,7 +146,11 @@ def main(argv=None) -> None:
             print("No trained model yet (run `train`) - dashboard will rank by gap + volume only.")
         fixed = _now(args, provider)
         now_fn = (lambda: fixed) if args.synthetic else (lambda: datetime.now(IST))
-        serve(DashboardState(cfg, provider, model, universe, now_fn, args.synthetic, args.refresh), port=args.port)
+        from dataclasses import replace
+        cfg = replace(cfg, refresh_seconds=args.refresh, hot_size=args.hot or cfg.hot_size,
+                      slice_size=args.slice or cfg.slice_size)
+        serve(DashboardState(cfg, provider, model, universe, now_fn, args.synthetic, args.refresh,
+                             meta=load_meta(cfg)), port=args.port)
 
     elif args.cmd == "readiness":
         checks = readiness(cfg, provider.name)
@@ -146,8 +165,17 @@ def main(argv=None) -> None:
         model = GapModel.load(cfg.model_path)
         if model is None:
             print("No trained model (run `train`) - falling back to gap + volume ranking.")
-        scan = Scanner(provider, model, cfg).scan(universe, now=_now(args, provider), refresh=True)
+        if len(universe) > 1000 and not args.synthetic:
+            print(f"Fetching live prices for {len(universe)} symbols - this can take a few minutes. "
+                  f"For continuous updates use `dashboard` instead.")
+        scan, full = Scanner(provider, model, cfg).scan(universe, now=_now(args, provider), refresh=True,
+                                                       return_all=True)
         print(scan.to_string(index=False) if not scan.empty else "No candidates (market not open yet?)")
+        if len(full):
+            print(f"\nAll {len(full)} stocks saved to {cfg.data_dir / 'latest_all.csv'} (biggest % gain first).")
+            if args.all:
+                print(full.sort_values("live_pct", ascending=False)[
+                    ["price", "prev_close", "gap_pct", "live_pct", "since_open_pct", "volume", "prob"]].to_string())
 
     elif args.cmd == "watch":
         wl = Watchlist(cfg.watchlist_path)
@@ -162,6 +190,9 @@ def main(argv=None) -> None:
 
     elif args.cmd == "run":
         model = GapModel.load(cfg.model_path)
+        hist = Scanner(provider, None, cfg).load_history(universe, datetime.now(IST).date())
+        universe = list(liquid_subset(hist, cfg.train_symbols))     # paper-trade only the most liquid names
+        print(f"Paper trading universe: {len(universe)} most liquid stocks")
         eng = Engine(cfg, provider, model, PaperBroker(cfg.capital, cfg.slippage_bps),
                      Watchlist(cfg.watchlist_path), universe)
         trades = eng.run_day()

@@ -195,17 +195,74 @@ class T(unittest.TestCase):
         snap = st.snapshot()
         self.assertEqual(snap["status"], "ok")
         self.assertTrue(snap["demo"])
-        self.assertLessEqual(len(snap["rows"]), 20)
+        self.assertLessEqual(len(snap["top"]), 20)
+        self.assertGreater(len(snap["all"]), 20)           # every stock is listed, not just the top 20
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _handler(st))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}"
             api = _json.loads(urllib.request.urlopen(base + "/api/scan", timeout=5).read())
-            self.assertEqual(len(api["rows"]), len(snap["rows"]))
-            self.assertIn("AI Gap-up Scanner", urllib.request.urlopen(base + "/", timeout=5).read().decode())
+            self.assertEqual(len(api["all"]), len(snap["all"]))
+            self.assertIn("NSE + BSE AI Scanner", urllib.request.urlopen(base + "/", timeout=5).read().decode())
         finally:
             srv.shutdown(); srv.server_close()
         self.assertIn("DEMO", PAGE)
+
+    def test_rotating_slices_cover_whole_market(self):
+        from nse_ai_trader.dashboard import DashboardState
+        uni = [f"DEMO{i:04d}.NS" for i in range(1300)]
+        cfg = Config(data_dir=Path(self.tmp.name) / "rot", min_avg_turnover_cr=0.0, min_price=1.0,
+                     hot_size=50, slice_size=400)
+        fixed = datetime.combine(MONDAY, time(9, 20), tzinfo=IST)
+        st = DashboardState(cfg, SyntheticProvider(asof=MONDAY), self.model, uni, lambda: fixed, demo=True, refresh=30)
+        for _ in range(4):                       # 4 cycles x 400 >= 1300
+            st.refresh_once()
+        snap = st.snapshot()
+        self.assertEqual(snap["status"], "ok")
+        self.assertGreaterEqual(snap["loaded"], 1290)       # whole market now has live data
+        self.assertEqual(len(snap["all"]), snap["loaded"])
+        self.assertLessEqual(snap["fetched"], 50 + 400 + 5)  # a cycle never fetches more than hot + slice
+
+    def test_universe_parse_load_and_dedupe(self):
+        from nse_ai_trader.universe import load_universe, parse_bse_json, parse_nse_csv
+        nse = parse_nse_csv("SYMBOL,NAME OF COMPANY, SERIES\nDELTACORP,Delta Corp,EQ\nXYZ,Xyz,GB\nZAGGLE,Zaggle,BE\n")
+        self.assertEqual([x[0] for x in nse], ["DELTACORP", "ZAGGLE"])      # GB series excluded
+        bse = parse_bse_json({"Table": [{"SCRIP_CD": "532826", "scrip_id": "ZAGGLE", "Scrip_Name": "Zaggle", "Status": "Active"},
+                                        {"SCRIP_CD": "540001", "scrip_id": "ONLYBSE", "Scrip_Name": "Only Bse", "Status": "Active"},
+                                        {"SCRIP_CD": "1", "scrip_id": "DEAD", "Status": "Suspended"}]})
+        self.assertEqual([b[0] for b in bse], ["532826", "540001"])
+        cfg = Config(data_dir=Path(self.tmp.name) / "uni", exchange="BOTH")
+        cfg.ensure_dirs()
+        (cfg.data_dir / "universe.txt").write_text("DELTACORP\nZAGGLE\n")
+        (cfg.data_dir / "universe_bse.txt").write_text("532826\n540001\n")
+        pd.DataFrame([("532826.BO", "Zaggle", "BSE", "ZAGGLE"), ("540001.BO", "Only Bse", "BSE", "ONLYBSE")],
+                     columns=["ticker", "name", "exchange", "alias"]).to_csv(cfg.data_dir / "universe_meta.csv", index=False)
+        u = load_universe(cfg)
+        self.assertEqual(u, ["DELTACORP.NS", "ZAGGLE.NS", "540001.BO"])       # dual-listed ZAGGLE not doubled
+        self.assertEqual(load_universe(Config(data_dir=cfg.data_dir, exchange="NSE")), ["DELTACORP.NS", "ZAGGLE.NS"])
+
+    def test_liquid_subset_and_microcaps_still_listed(self):
+        from nse_ai_trader.features import liquid_subset
+        sub = liquid_subset(self.hist, 10)
+        self.assertEqual(len(sub), 10)
+        t = {s: float((d["Close"] * d["Volume"]).tail(60).mean()) for s, d in self.hist.items()}
+        self.assertEqual(set(sub), set(sorted(t, key=t.get, reverse=True)[:10]))
+        # AI top list filters out sub-Rs20 stocks, but the full frame must still contain them
+        cfg = Config(data_dir=Path(self.tmp.name) / "micro")
+        sc = Scanner(self.prov, self.model, cfg)
+        base = sc.base(SYMS, MONDAY)
+        cur = sc.fetch_current(SYMS, MONDAY)
+        cur.loc[SYMS[0], ["open", "high", "low", "last"]] = [1.6, 1.7, 1.55, 1.65]   # a Rs1.6 stock
+        full = sc.evaluate(base, cur, datetime.combine(MONDAY, time(9, 20), tzinfo=IST))
+        self.assertIn(SYMS[0], full.index)
+        self.assertFalse(bool(full.loc[SYMS[0], "liquid"]))
+        self.assertNotIn(SYMS[0], set(sc.rank(full)["symbol"]))
+
+    def test_history_cache_follows_the_stock_list(self):
+        cfg = Config(data_dir=Path(self.tmp.name) / "cachekey")
+        sc = Scanner(self.prov, None, cfg)
+        self.assertEqual(len(sc.load_history(SYMS[:10], MONDAY)), 10)
+        self.assertEqual(len(sc.load_history(SYMS[:25], MONDAY)), 25)    # bigger universe must not reuse the old cache
 
 
 if __name__ == "__main__":

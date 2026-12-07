@@ -9,7 +9,7 @@ import pandas as pd
 
 from .config import Config
 from .metrics import performance
-from .features import build_panel
+from .features import build_panel, liquid_subset
 from .model import GapModel
 from .store import load_store
 
@@ -75,7 +75,7 @@ def retrain(cfg: Config, provider, universe: list[str], force: bool = False) -> 
     if not (need or force):
         return f"No retrain needed: {why}"
     hist = Scanner(provider, None, cfg).load_history(universe, pd.Timestamp.today().date(), refresh=True)
-    GapModel().fit(build_panel(hist)).save(cfg.model_path)
+    GapModel().fit(build_panel(liquid_subset(hist, cfg.train_symbols))).save(cfg.model_path)
     return f"Retrained and saved ({'forced' if force and not need else why})"
 
 

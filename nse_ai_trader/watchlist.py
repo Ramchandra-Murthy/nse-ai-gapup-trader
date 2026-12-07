@@ -50,6 +50,18 @@ class Watchlist:
             self._save()
         return added
 
+    def refresh_from(self, full: pd.DataFrame) -> pd.DataFrame:
+        """Watchlist rows priced from an already-computed scan frame (no extra network calls)."""
+        rows = []
+        for s, it in self.items.items():
+            r = full.loc[s] if len(full) and s in full.index else None
+            last = float(r["price"]) if r is not None else None
+            pa = it.get("price_added")
+            rows.append({"symbol": s, "last": last, "day_%": float(r["live_pct"]) if r is not None else None,
+                         "since_added_%": (last / pa - 1) * 100 if last and pa else None,
+                         "added": it["added"][:10], "reason": it["reason"], "note": it.get("note", "")})
+        return pd.DataFrame(rows)
+
     def refresh(self, provider, today: date | None = None) -> pd.DataFrame:
         today = today or datetime.now(IST).date()
         syms = list(self.items)

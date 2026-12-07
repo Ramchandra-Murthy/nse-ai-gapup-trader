@@ -17,7 +17,7 @@ class Config:
     data_dir: Path = Path("data")
 
     # --- universe / scanner -------------------------------------------
-    exchange: str = "NSE"            # NSE | BSE | BOTH
+    exchange: str = "BOTH"           # NSE | BSE | BOTH (all NSE stocks + BSE-only stocks)
     top_n: int = 20                  # stocks thrown up at the open
     history_days: int = 900          # calendar days of daily history (>= 1 year for 52w high)
     min_price: float = 20.0          # skip penny stocks (Rs)
@@ -30,6 +30,12 @@ class Config:
     w_prob: float = 0.50
     w_gap: float = 0.30
     w_vol: float = 0.20
+
+    # --- live dashboard / scanning cadence ---------------------------------
+    refresh_seconds: int = 30        # dashboard cycle length
+    hot_size: int = 250              # biggest movers re-fetched EVERY cycle (plus the watchlist)
+    slice_size: int = 500            # rest of the market is refreshed in rotating slices of this size
+    train_symbols: int = 500         # model trains on the N most liquid stocks (0 = all); scanning covers everything
 
     # --- risk / execution (paper) ---------------------------------------
     capital: float = 1_000_000.0

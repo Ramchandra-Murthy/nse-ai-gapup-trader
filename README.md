@@ -8,7 +8,7 @@ the signals with risk controls. Data: **yfinance** (`.NS` = NSE, `.BO` = BSE).
 
 ```bash
 pip install -r requirements.txt
-python -m nse_ai_trader universe --fetch      # optional: Nifty 500 list instead of the default ~100 names
+python -m nse_ai_trader universe --fetch      # download ALL NSE stocks + BSE-only stocks (names included); done automatically on first run
 python -m nse_ai_trader update                # append latest daily bars to the local store (run after close)
 python -m nse_ai_trader train                 # fit the model; prints hold-out AUC, precision/recall, confusion counts
 python -m nse_ai_trader backtest              # walk-forward: AI vs plain gap ranking, with/without stop+target
@@ -18,13 +18,31 @@ python -m nse_ai_trader monitor               # live signal precision + retrain 
 python -m nse_ai_trader retrain [--force]     # retrain only when the monitor says the model degraded
 python -m nse_ai_trader readiness             # go-live checklist from your paper-trading journal
 python -m nse_ai_trader scan                  # run at ~09:16 IST on a trading day -> top 20
-python -m nse_ai_trader dashboard             # LIVE page at http://localhost:8000, re-scans every 60s (use --synthetic for a demo)
+python -m nse_ai_trader dashboard             # LIVE page at http://localhost:8000, whole market, updates every 30s
+python -m nse_ai_trader --synthetic --demo-size 3000 dashboard   # offline demo with 3,000 fake stocks
 python -m nse_ai_trader watch list|refresh|add TCS|remove TCS
 python -m nse_ai_trader run                   # full paper-trading day (start before 09:15)
-python -m nse_ai_trader --exchange BOTH scan  # NSE + extra BSE names from data/bse_extra.txt
+python -m nse_ai_trader --exchange NSE dashboard   # NSE only (default is BOTH = NSE + BSE-only)
+python -m nse_ai_trader scan --all            # every stock, biggest % gain first; also saved to data/latest_all.csv
 python -m nse_ai_trader --synthetic scan      # offline demo with fake data
 python -m unittest discover -s tests -v       # offline tests
 ```
+
+## Whole-market coverage and the 30-second refresh
+
+* **Universe:** every NSE stock (EQ/BE/BZ/SM/ST series) plus BSE-listed stocks that are not on NSE, with company names. The
+  lists are downloaded from the exchanges on first run. If a download is blocked, save NSE's `EQUITY_L.csv` as
+  `data/EQUITY_L.csv` and put BSE scrip codes (one per line) in `data/universe_bse.txt`. Without either, the system falls
+  back to ~100 large caps and says so. (I could not test the exchange downloads from my sandbox, only the parsers.)
+* **Nothing is filtered out of the "All stocks" table**, including penny and illiquid names; they are shown dimmed. The
+  "AI top picks" box is restricted to liquid stocks (price above Rs 20 and enough turnover) because the model is trained
+  on liquid stocks and its probability is not reliable for tiny names. Sort or search the full table instead.
+* **Why a cycle is not a full re-scan:** Yahoo cannot serve ~4,500 stocks every 30 seconds. Each 30-second cycle re-fetches
+  the top ~250 movers plus your watchlist, and rotates through the rest of the market in slices of 500 (so everything
+  refreshes every few minutes). The header shows how long each cycle took and how many stocks were re-fetched. The first
+  run downloads price history for the whole market (10-30 minutes, cached afterwards).
+* **Training** uses the 500 most liquid stocks (`Config.train_symbols`); scanning covers everything. Paper trading
+  (`run`) also uses those 500 so entries are not delayed by a market-wide download.
 
 ## How it works
 

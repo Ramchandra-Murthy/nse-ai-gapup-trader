@@ -56,6 +56,15 @@ def today_bars(bars: pd.DataFrame | None, today: date) -> pd.DataFrame:
     return bars[np.array(bars.index.date) == today]
 
 
+TODAY_COLS = ["open", "high", "low", "last", "volume"]
+
+
+def _today_frame(rows: dict) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=TODAY_COLS, dtype=float)
+    return pd.DataFrame.from_dict(rows, orient="index", columns=TODAY_COLS).astype(float)
+
+
 # --------------------------------------------------------------------------- yfinance
 class YFinanceProvider:
     """Thin wrapper over yfinance. Note: Yahoo's NSE/BSE feed is unofficial and may be delayed."""
@@ -78,12 +87,38 @@ class YFinanceProvider:
                 log.warning("yfinance chunk failed (%s..): %s", part[0], exc)
                 continue
             out.update(_split(raw, part))
+            log.info("yfinance: %d/%d symbols requested", min(i + self.chunk, len(symbols)), len(symbols))
         return out
 
     def daily(self, symbols: list[str], days: int) -> dict[str, pd.DataFrame]:
         start = (date.today() - timedelta(days=days)).isoformat()
         raw = self._download(symbols, start=start, interval="1d")
         return {s: _clean_daily(d) for s, d in raw.items() if len(d)}
+
+    def today_bar(self, symbols: list[str], today: date, chunk: int = 150) -> pd.DataFrame:
+        """Cheap live snapshot: today's daily bar (open / high / low / last / volume) per symbol.
+        One light request per chunk instead of heavy 1-minute data, so thousands of stocks stay feasible."""
+        import yfinance as yf
+
+        rows = {}
+        for i in range(0, len(symbols), chunk):
+            part = symbols[i : i + chunk]
+            try:
+                raw = yf.download(part, period="5d", interval="1d", group_by="ticker", auto_adjust=False,
+                                  progress=False, threads=True)
+            except Exception as exc:
+                log.warning("live chunk failed (%s..): %s", part[0], exc)
+                continue
+            for s, df in _split(raw, part).items():
+                try:
+                    df = _clean_daily(df)
+                except Exception:
+                    continue
+                df = df[df.index == pd.Timestamp(today)]
+                if len(df):
+                    r = df.iloc[-1]
+                    rows[s] = (r["Open"], r["High"], r["Low"], r["Close"], r.get("Volume", 0.0))
+        return _today_frame(rows)
 
     def intraday(self, symbols: list[str], interval: str = "1m") -> dict[str, pd.DataFrame]:
         raw = self._download(symbols, period="1d", interval=interval, prepost=False)
@@ -132,6 +167,15 @@ class SyntheticProvider:
 
     def daily(self, symbols, days=None):
         return {s: self._gen(s)["daily"].iloc[:-1].copy() for s in symbols}
+
+    def today_bar(self, symbols, today=None) -> pd.DataFrame:
+        k = self.minutes_available()
+        rows = {}
+        if k:
+            for s in symbols:
+                m = self._gen(s)["intraday"].iloc[:k]
+                rows[s] = (m["Open"].iloc[0], m["High"].max(), m["Low"].min(), m["Close"].iloc[-1], m["Volume"].sum())
+        return _today_frame(rows)
 
     def minutes_available(self) -> int:
         if self.clock is None:
