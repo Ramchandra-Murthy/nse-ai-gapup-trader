@@ -113,7 +113,20 @@ def fetch_nse(cfg: Config) -> list[tuple[str, str]]:
 
 def fetch_bse(cfg: Config) -> list[tuple[str, str, str]]:
     try:
-        return parse_bse_json(_get(BSE_URL).json())
+        import requests
+        ses = requests.Session()
+        ses.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/124.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9",
+            "Origin": "https://www.bseindia.com", "Referer": "https://www.bseindia.com/"})
+        try:
+            ses.get("https://www.bseindia.com/", timeout=20)      # pick up cookies like a browser would
+        except Exception:
+            pass
+        r = ses.get(BSE_URL, timeout=60)
+        r.raise_for_status()
+        return parse_bse_json(r.json())
     except Exception as exc:
         LAST_ERRORS["bse"] = f"{type(exc).__name__}: {exc}"
         log.warning("Could not download the BSE list (%s). Put BSE scrip codes in data/universe_bse.txt.", exc)
