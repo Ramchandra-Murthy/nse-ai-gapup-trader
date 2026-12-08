@@ -169,7 +169,7 @@ class TechnicalScanner:
                 "Medium" if atr_pct >= 3 else "Low"
             )
             trend = "Bullish" if price > values["ema20"] and values["ema20"] > values["ema50"] else (
-                "Bearish" if price < values["ema20"] and price < values["ema50"] else "Neutral"
+                "Bearish" if price < values["ema20"] and values["ema20"] < values["ema50"] else "Neutral"
             )
             rows.append({
                 "symbol": symbol,
