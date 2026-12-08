@@ -14,7 +14,7 @@ from typing import Mapping
 import pandas as pd
 
 COLUMNS = [
-    "symbol", "exchange", "sector", "price", "avg_turnover",
+    "symbol", "exchange", "sector", "price", "price_source", "avg_turnover",
     "trend", "rsi", "macd", "atr", "technical_score",
     "signal_alignment_pct", "risk_band", "momentum_pct",
 ]
@@ -155,10 +155,12 @@ class TechnicalScanner:
         for symbol, values in self._indicators.items():
             quote = live.loc[symbol] if live is not None and symbol in live.index else None
             price = values["previous_close"]
+            price_source = "Prior close"
             if quote is not None:
                 candidate = quote.get("price", quote.get("last", price))
                 if pd.notna(candidate) and float(candidate) > 0:
                     price = float(candidate)
+                    price_source = "Cached live bar"
 
             score, alignment, momentum = _technical_score(
                 price, values["ema20"], values["ema50"], values["rsi"],
@@ -176,6 +178,7 @@ class TechnicalScanner:
                 "exchange": "BSE" if symbol.endswith(".BO") else "NSE",
                 "sector": "Unclassified",
                 "price": round(price, 2),
+                "price_source": price_source,
                 "avg_turnover": round(values["avg_turnover"], 2),
                 "trend": trend,
                 "rsi": round(values["rsi"], 2),
