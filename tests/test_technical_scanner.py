@@ -35,6 +35,7 @@ class TechnicalScannerTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result.iloc[0]["symbol"], "TEST.NS")
         self.assertEqual(result.iloc[0]["price"], 146.0)
+        self.assertEqual(result.iloc[0]["price_source"], "Cached live bar")
         self.assertEqual(result.iloc[0]["sector"], "Unclassified")
         self.assertGreaterEqual(result.iloc[0]["technical_score"], 0)
         self.assertLessEqual(result.iloc[0]["technical_score"], 100)
@@ -46,6 +47,7 @@ class TechnicalScannerTests(unittest.TestCase):
             {"TEST.BO": self.history}, pd.DataFrame(), self.now
         )
         self.assertEqual(result.iloc[0]["price"], 145.0)
+        self.assertEqual(result.iloc[0]["price_source"], "Prior close")
         self.assertEqual(result.iloc[0]["exchange"], "BSE")
 
     def test_today_candle_is_excluded(self):
