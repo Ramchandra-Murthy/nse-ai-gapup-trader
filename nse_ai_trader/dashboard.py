@@ -18,6 +18,7 @@ import pandas as pd
 from .config import IST, MARKET_CLOSE, MARKET_OPEN
 from .recorder import SnapshotRecorder
 from .scanner import Scanner
+from .technical_scanner import TechnicalScanner
 from .watchlist import Watchlist
 
 log = logging.getLogger(__name__)
@@ -64,6 +65,8 @@ class DashboardState:
     def __init__(self, cfg, provider, model, universe, now_fn, demo: bool, refresh: int | None = None, meta=None):
         self.cfg, self.provider, self.universe, self.now_fn = cfg, provider, universe, now_fn
         self.scanner = Scanner(provider, model, cfg)
+        self.technical_scanner = TechnicalScanner(history_ttl=900)
+        self._technical_ready = False
         self.watchlist = Watchlist(cfg.watchlist_path)
         self.demo, self.refresh = demo, int(refresh or cfg.refresh_seconds)
         self.meta = meta or {}
@@ -125,6 +128,17 @@ class DashboardState:
             self.cur = pd.concat([self.cur.drop(index=new.index.intersection(self.cur.index)), new])
             self.full = self.scanner.evaluate(base, self.cur, now)
             top = self.scanner.rank(self.full)
+            technical_error = None
+            try:
+                technical = self.technical_scanner.scan(
+                    self.scanner.history_data, self.full, now,
+                    force_history=not self._technical_ready,
+                )
+                self._technical_ready = True
+            except Exception as exc:
+                log.exception("technical scan failed")
+                technical = pd.DataFrame()
+                technical_error = f"{type(exc).__name__}: {exc}"
             if self.cfg.record_snapshots and market_status(now) == "open" and len(new):
                 fresh = self.full.loc[self.full.index.intersection(new.index)]
                 self.recorded_today += self.recorder.write(now, fresh)
@@ -141,7 +155,9 @@ class DashboardState:
                                  "l": r.live_pct, "o": r.since_open_pct, "v": r.volume, "r": r.rvol_live,
                                  "pr": r.prob, "lq": bool(r.liquid)})
             payload = {"status": "ok", "phase": "", "error": None, "all": _clean(rows), "top": _records(top),
-                       "watchlist": _records(wl), "auto_added": added, "loaded": int(len(self.full)),
+                       "watchlist": _records(wl), "technical_rows": _records(technical),
+                       "technical_count": int(len(technical)), "technical_error": technical_error,
+                       "auto_added": added, "loaded": int(len(self.full)),
                        "no_history": int(len(self.universe) - len(base)),
                        "hot": n_hot, "fetched": len(syms),
                        "recorded_today": self.recorded_today}
@@ -246,6 +262,10 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 <div id="mq" class="warn" style="display:none"></div>
 <div class="mut" id="meta"></div>
 
+<h2>Technical market scan <span class="mut" id="techcnt"></span></h2>
+<div class="mut">Daily EMA20/EMA50, RSI14, MACD, ATR14, momentum and turnover. Technical Score is a transparent rules-based score, not an AI prediction. Live prices reuse the main scanner's cached quotes.</div>
+<div class="scroll"><table id="tech"><thead><tr><th class="l">Symbol</th><th>Exch</th><th>Price</th><th>Avg turnover (₹)</th><th>Trend</th><th>RSI</th><th>MACD</th><th>ATR</th><th>Technical score</th><th>Signal alignment</th><th>Risk</th><th>Momentum</th></tr></thead><tbody></tbody></table></div>
+
 <h2>AI top picks <span class="mut">(liquid stocks only: price above Rs 20 and enough turnover; ranked by model probability, gap and volume)</span></h2>
 <div class="scroll" style="max-height:none"><table id="t"><thead><tr><th>#</th><th class="l">Symbol</th><th>Price</th><th>Gap</th><th>Live vs prev close</th><th>Since open</th><th>AI prob</th><th>Rel. volume</th><th>Flag</th></tr></thead><tbody></tbody></table></div>
 
@@ -262,7 +282,7 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 
 <h2>Watchlist</h2>
 <div class="scroll" style="max-height:none"><table id="wl"><thead><tr><th class="l">Symbol</th><th>Last</th><th>Day</th><th>Since added</th><th class="l">Added</th><th class="l">Why</th></tr></thead><tbody></tbody></table></div>
-<p class="mut">Rank = 50% model probability + 30% gap size + 20% volume. AI probability is trained on liquid stocks, so treat it as unreliable for tiny illiquid names. Research tool, not investment advice; Yahoo data can be delayed.</p>
+<p class="mut">Technical Score is a rules-based composite (trend, MACD, RSI, momentum and liquidity); signal alignment is the percentage of four checks that pass, not a calibrated probability. It is separate from the trained gap-up model. Rank = 50% model probability + 30% gap size + 20% volume. AI probability is trained on liquid stocks, so treat it as unreliable for tiny illiquid names. Research tool, not investment advice; Yahoo data can be delayed.</p>
 <script>
 const COLS=[['n','Company','l'],['s','Symbol','l'],['x','Exch','l'],['p','Price'],['pc','Prev close'],['g','Gap %'],['l','Live %'],['o','Since open %'],['v','Volume'],['r','Rel. vol'],['pr','AI prob']];
 let D={all:[],top:[],watchlist:[]},sortKey='l',sortDir=-1,DEMO=false,refresh=30,last=Date.now();
@@ -291,6 +311,10 @@ async function load(){
    $('load').style.display=d.status==='loading'?'block':'none';$('load').textContent=d.phase||'';
    const q=d.quality||{};$('mq').style.display=q.text?'block':'none';$('mq').textContent=q.text||'';
    $('meta').textContent=`${d.symbols} symbols (NSE+BSE) · live data for ${d.loaded??0}${d.no_history?` (${d.no_history} skipped: under 80 days of history)`:''} · source: ${d.provider} · model: ${d.model} · recording ${d.recorded_today??0} price points today · cycle ${d.cycle} took ${d.cycle_s}s (re-fetched ${d.fetched??0}: ${d.hot??0} top movers + rotating slice)`;
+   const tr=d.technical_rows||[];
+   $('techcnt').textContent=`(${tr.length} stocks)`;
+   $('tech').querySelector('tbody').innerHTML=tr.length?tr.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${r.exchange}</td><td>${f(r.price)}</td><td>${vol(r.avg_turnover)}</td><td class="${r.trend==='Bullish'?'up':r.trend==='Bearish'?'dn':''}">${r.trend}</td><td>${f(r.rsi)}</td><td>${f(r.macd,4)}</td><td>${f(r.atr)}</td><td>${r.technical_score}</td><td>${r.signal_alignment_pct}%</td><td>${r.risk_band}</td>${pct(r.momentum_pct)}</tr>`).join(''):'<tr><td colspan="12" class="l mut">Technical scan is not available yet.</td></tr>';
+   if(d.technical_error){$('techcnt').textContent+=' · '+d.technical_error}
    $('t').querySelector('tbody').innerHTML=(d.top||[]).length?d.top.map(r=>`<tr><td>${r.rank}</td><td class="l sym">${sym(r.symbol)}</td><td>${f(r.price)}</td>${pct(r.gap_pct)}${pct(r.live_pct)}${pct(r.since_open_pct)}<td>${f(r.prob)}</td><td>${f(r.rvol_live)}x</td><td><span class="b ${r.signal?'sig':''}">${r.signal?'SIGNAL':'watch'}</span></td></tr>`).join(''):'<tr><td colspan="9" class="l mut">No candidates yet (market not open, or still loading).</td></tr>';
    $('wl').querySelector('tbody').innerHTML=(d.watchlist||[]).length?d.watchlist.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${f(r.last)}</td>${pct(r['day_%'])}${pct(r['since_added_%'])}<td class="l">${r.added}</td><td class="l mut">${r.reason}</td></tr>`).join(''):'<tr><td colspan="6" class="l mut">Empty. Flagged signals are added automatically.</td></tr>';
    renderAll();}
