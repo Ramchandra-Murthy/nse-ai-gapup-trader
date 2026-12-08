@@ -31,6 +31,8 @@ class Scanner:
         self.provider, self.model, self.cfg = provider, model, cfg
         self._base: pd.DataFrame | None = None
         self._base_key = None
+        # Raw daily history is shared with dashboard modules that derive indicators.
+        self.history_data: dict[str, pd.DataFrame] = {}
 
     # ---------------------------------------------------------------- history (cached per day)
     def load_history(self, symbols: list[str], today, refresh: bool = False) -> dict[str, pd.DataFrame]:
@@ -44,9 +46,11 @@ class Scanner:
         return hist
 
     def base(self, symbols: list[str], today, refresh: bool = False) -> pd.DataFrame:
-        key = (str(today), len(symbols))
+        # Include the actual symbols in the key: two different universes can have equal lengths.
+        key = (str(today), tuple(symbols))
         if self._base is None or self._base_key != key or refresh:
-            self._base = build_base(self.load_history(symbols, today, refresh), today)
+            self.history_data = self.load_history(symbols, today, refresh)
+            self._base = build_base(self.history_data, today)
             self._base_key = key
         return self._base
 
