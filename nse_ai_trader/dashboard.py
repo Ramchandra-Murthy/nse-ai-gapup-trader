@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pandas as pd
 
 from .config import IST, MARKET_CLOSE, MARKET_OPEN
+from .intraday import IntradayDesk
 from .recorder import SnapshotRecorder
 from .scanner import Scanner
 from .technical_scanner import TechnicalScanner
@@ -79,6 +80,7 @@ class DashboardState:
         self._base_ready = False
         self.live_universe: list[str] = []
         self.recorder = SnapshotRecorder(cfg)
+        self.desk = IntradayDesk(cfg, provider)
         self.recorded_today = 0
 
     # ------------------------------------------------------------------ helpers
@@ -142,6 +144,11 @@ class DashboardState:
             if self.cfg.record_snapshots and market_status(now) == "open" and len(new):
                 fresh = self.full.loc[self.full.index.intersection(new.index)]
                 self.recorded_today += self.recorder.write(now, fresh)
+            try:
+                intraday = self.desk.update(self.full, now, force=self.demo)
+            except Exception as exc:
+                log.exception("intraday desk failed")
+                intraday = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             self.watchlist = Watchlist(self.cfg.watchlist_path)
             added = self.watchlist.auto_add(top) if len(top) else []
             wl = self.watchlist.refresh_from(self.full) if self.watchlist.items else pd.DataFrame()
@@ -157,7 +164,7 @@ class DashboardState:
                                  "pr": r.prob, "lq": bool(r.liquid)})
             payload = {"status": "ok", "phase": "", "error": None, "all": _clean(rows), "top": _records(top),
                        "watchlist": _records(wl), "technical_rows": _records(technical),
-                       "technical_count": int(len(technical)), "technical_error": technical_error,
+                       "technical_count": int(len(technical)), "technical_error": technical_error, "intraday": intraday,
                        "auto_added": added, "loaded": int(len(self.full)),
                        "no_history": int(len(self.universe) - len(base)),
                        "hot": n_hot, "fetched": len(syms),
@@ -243,6 +250,14 @@ def _handler(state: DashboardState):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path == "/download/journal.csv":
+                body = ("\ufeff" + state.desk.journal_csv()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="paper_trade_journal.csv"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif path in ("/", "/index.html"):
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             else:
@@ -295,6 +310,15 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 <div id="mq" class="warn" style="display:none"></div>
 <div class="mut" id="meta"></div>
 
+<h2>Day-trade desk <span class="pill" id="deskmode">PAPER</span> <span class="mut" id="deskinfo"></span></h2>
+<div class="warn" id="deskwarn">Paper trading only: this page never places real orders. The ORB / VWAP rules below are NOT proven to make money; judge them on the paper record (scorecard) over 20+ days, after costs, before risking real money. Wait for a BUY to be confirmed on your own chart; never chase.</div>
+<div id="desksum" class="mut"></div>
+<div class="scroll" style="max-height:none"><table id="setups"><thead><tr><th class="l">Symbol</th><th class="l">Strategy</th><th class="l">Status</th><th>Price</th><th>Entry</th><th>Stop</th><th>Target</th><th>Qty</th><th>Max loss Rs</th><th>Costs Rs</th><th>Range hi / lo</th><th>VWAP</th><th class="l">Why</th></tr></thead><tbody></tbody></table></div>
+<h3 style="font-size:14px;margin:14px 0 4px">Open paper positions</h3>
+<div class="scroll" style="max-height:none"><table id="pos"><thead><tr><th class="l">Symbol</th><th class="l">Strategy</th><th>Qty</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th>Unrealised Rs</th><th class="l">Since</th></tr></thead><tbody></tbody></table></div>
+<h3 style="font-size:14px;margin:14px 0 4px">Closed paper trades today <a href="/download/journal.csv" download style="font-weight:400;font-size:12px">Download journal CSV (all days)</a></h3>
+<div class="scroll" style="max-height:none"><table id="cl"><thead><tr><th class="l">Symbol</th><th class="l">Strategy</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Net P&amp;L Rs</th><th>R</th><th class="l">Reason</th><th class="l">Exit time</th></tr></thead><tbody></tbody></table></div>
+
 <h2>Technical market scan <span class="mut" id="techcnt"></span></h2>
 <div class="mut">Daily EMA20/EMA50, RSI14, MACD, ATR14, momentum and turnover. Technical Score is a transparent rules-based score, not an AI prediction. Live prices reuse the main scanner's cached quotes.</div>
 <div class="scroll"><table id="tech"><thead><tr><th class="l">Symbol</th><th>Exch</th><th>Open</th><th>Current price</th><th>Price source</th><th>Avg turnover (₹)</th><th>Trend</th><th>RSI</th><th>MACD</th><th>ATR</th><th>Technical score</th><th>Signal alignment</th><th>Risk</th><th>Momentum</th></tr></thead><tbody></tbody></table></div>
@@ -326,6 +350,20 @@ const f=(v,d=2)=>v==null||isNaN(v)?'-':Number(v).toFixed(d);
 const pct=v=>v==null||isNaN(v)?'<td>-</td>':`<td class="${v>=0?'up':'dn'}">${v>=0?'+':''}${Number(v).toFixed(2)}%</td>`;
 const sym=s=>(DEMO?'DEMO·':'')+String(s).replace(/\.(NS|BO)$/,'');
 const vol=v=>v==null?'-':Intl.NumberFormat('en-IN',{notation:'compact',maximumFractionDigits:1}).format(v);
+const rs=v=>v==null?'<td>-</td>':`<td class="${v>=0?'up':'dn'}">${v>=0?'+':''}${Number(v).toFixed(2)}</td>`;
+function renderDesk(i){
+ if(!i){return}
+ const L=i.limits||{},D2=i.day||{};
+ $('deskinfo').textContent=i.status==='ok'?`as of ${i.asof} · limits: capital Rs ${L.capital}, max loss/trade Rs ${L.max_risk_per_trade}, daily loss Rs ${L.daily_loss_limit}, ${L.max_trades_per_day} trades/day, no entries after ${L.last_entry}, square-off ${L.square_off}`:(i.status==='closed'?'market closed':(i.error||i.status||''));
+ const sc=i.scorecard||{};
+ $('desksum').innerHTML=(D2.net!=null?`Today: net <b class="${D2.net>=0?'up':'dn'}">Rs ${D2.net}</b> (realised ${D2.realized}, open ${D2.unrealized}) · trades ${D2.trades_taken}/${L.max_trades_per_day}${D2.halted?` · <b class="dn">HALTED: ${D2.halt_reason}</b>`:''} · `:'')+`Paper record: ${sc.trades||0} trades over ${sc.days||0} day(s)${sc.trades?`, net Rs ${sc.net_pnl}, win rate ${sc.win_rate_pct}%, avg ${sc.avg_r}R, profit factor ${sc.profit_factor??'-'}`:''}. ${sc.verdict||''}`+((i.notes||[]).length?` <b class="dn">${i.notes.join('; ')}</b>`:'');
+ const st=(i.setups||[]);
+ $('setups').querySelector('tbody').innerHTML=st.length?st.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td class="l">${r.strategy||'-'}</td><td class="l"><span class="b ${r.status==='BUY'||r.status==='ENTERED'?'sig':''}">${r.status}</span></td><td>${f(r.price)}</td><td>${f(r.entry)}</td><td>${f(r.stop)}</td><td>${f(r.target)}</td><td>${r.qty||'-'}</td><td>${f(r.risk_rs,0)}</td><td>${f(r.cost_rs,1)}</td><td>${r.or_high!=null?f(r.or_high)+' / '+f(r.or_low):'-'}</td><td>${f(r.vwap)}</td><td class="l mut" style="white-space:normal;min-width:260px">${r.reason||''}</td></tr>`).join(''):`<tr><td colspan="13" class="l mut">${i.status==='closed'?'Market closed.':'No setups yet. Entries are considered from 09:30 once the 15-minute opening range is complete.'}</td></tr>`;
+ const ps=i.positions||[];
+ $('pos').querySelector('tbody').innerHTML=ps.length?ps.map(p=>`<tr><td class="l sym">${sym(p.symbol)}</td><td class="l">${p.strategy}</td><td>${p.qty}</td><td>${f(p.entry)}</td><td>${f(p.now)}</td><td>${f(p.stop)}${p.be_moved?' (BE)':''}</td><td>${f(p.target)}</td>${rs(p.unrealized)}<td class="l">${String(p.entry_time).slice(11,16)}</td></tr>`).join(''):'<tr><td colspan="9" class="l mut">None.</td></tr>';
+ const cl=i.closed||[];
+ $('cl').querySelector('tbody').innerHTML=cl.length?cl.map(p=>`<tr><td class="l sym">${sym(p.symbol)}</td><td class="l">${p.strategy}</td><td>${p.qty}</td><td>${f(p.entry)}</td><td>${f(p.exit)}</td>${rs(p.pnl)}<td>${f(p.r_multiple)}</td><td class="l">${p.reason}</td><td class="l">${String(p.exit_time).slice(11,16)}</td></tr>`).join(''):'<tr><td colspan="9" class="l mut">None yet.</td></tr>';
+}
 function head(){ $('hr').innerHTML='<th class="ns">#</th>'+COLS.map(([k,t,c])=>`<th class="${c||''}" data-k="${k}">${t}<span class="arrow">${sortKey===k?(sortDir<0?'▼':'▲'):''}</span></th>`).join('');
  document.querySelectorAll('#hr th[data-k]').forEach(th=>th.onclick=()=>{const k=th.dataset.k;if(sortKey===k)sortDir*=-1;else{sortKey=k;sortDir=(k==='n'||k==='s'||k==='x')?1:-1}head();renderAll()})}
 function renderAll(){
@@ -346,6 +384,7 @@ async function load(){
    $('load').style.display=d.status==='loading'?'block':'none';$('load').textContent=d.phase||'';
    const q=d.quality||{};$('mq').style.display=q.text?'block':'none';$('mq').textContent=q.text||'';
    $('meta').textContent=`${d.symbols} symbols (NSE+BSE) · live data for ${d.loaded??0}${d.no_history?` (${d.no_history} skipped: under 80 days of history)`:''} · source: ${d.provider} · model: ${d.model} · recording ${d.recorded_today??0} price points today · cycle ${d.cycle} took ${d.cycle_s}s (re-fetched ${d.fetched??0}: ${d.hot??0} top movers + rotating slice)`;
+   renderDesk(d.intraday);
    const OP={};(d.all||[]).forEach(x=>{OP[x.s]=x.op});
    const tr=d.technical_rows||[];
    $('techcnt').textContent=`(${tr.length} stocks)`;

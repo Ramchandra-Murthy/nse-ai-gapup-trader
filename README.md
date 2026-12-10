@@ -151,3 +151,21 @@ days on which a trade happened; `active_days` and `exposure_%` show how often th
 * Shorting gap-downs: mirror `levels()` and the entry rule (MIS shorts).
 * Better edge: add sector/index gap, pre-open (09:00-09:08) auction data, news/earnings flags, FII/DII data.
 * Scheduling: cron `10 9 * * 1-5 cd /path && python -m nse_ai_trader run` (set TZ=Asia/Kolkata).
+
+## Day-trade desk (paper trading, ORB + VWAP)
+
+The dashboard has a **Day-trade desk** panel at the top. Each cycle it takes the most active liquid gainers, downloads
+today's 5-minute candles and looks for two long setups using *completed* candles only:
+
+* **ORB** - a 5-min close above the 09:15-09:30 high, above VWAP, on at least 1.2x the recent average volume, and not
+  more than 0.6% above the range high (no chasing).
+* **VWAP reclaim** - after 3+ closes below VWAP, a green candle closes back above VWAP on higher volume.
+
+Each setup shows entry, stop, target (2R), quantity and the maximum loss. Defaults: Rs 10,000 capital, Rs 100 max loss
+per trade, Rs 200 daily loss limit, 2 trades per day, no entries after 14:30, square-off 15:15, round-trip costs must
+be under 0.25R. Override any of them in `data/intraday_params.json`, for example
+`{"capital": 20000, "max_risk_per_trade": 150}`.
+
+A **paper engine** takes fresh BUY setups under those limits, manages stop / target / break-even on 1-minute candles and
+writes every trade to `data/journal/intraday_trades_<date>.csv` (also downloadable from the page). It is restart-safe.
+**It never places real orders**, and the rules are not proven: judge them on the paper scorecard over 20+ days.
