@@ -206,6 +206,15 @@ class T(unittest.TestCase):
             api = _json.loads(urllib.request.urlopen(base + "/api/scan", timeout=5).read())
             self.assertEqual(len(api["all"]), len(snap["all"]))
             self.assertIn("NSE + BSE AI Scanner", urllib.request.urlopen(base + "/", timeout=5).read().decode())
+            # open price + current price are in the payload and in the downloadable CSV
+            self.assertTrue(all("op" in r and "p" in r for r in api["all"]))
+            resp = urllib.request.urlopen(base + "/download/all.csv", timeout=5)
+            self.assertIn("attachment", resp.headers["Content-Disposition"])
+            import csv as _csv, io as _io
+            rows = list(_csv.DictReader(_io.StringIO(resp.read().decode("utf-8-sig"))))
+            self.assertEqual(len(rows), len(api["all"]))
+            self.assertIn("open_price", rows[0]); self.assertIn("current_price", rows[0])
+            self.assertTrue(all(float(r["open_price"]) > 0 and float(r["current_price"]) > 0 for r in rows))
         finally:
             srv.shutdown(); srv.server_close()
         self.assertIn("DEMO", PAGE)

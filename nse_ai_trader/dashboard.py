@@ -148,10 +148,11 @@ class DashboardState:
             rows = []
             if len(self.full):
                 f = self.full
-                for sym, r in zip(f.index, f[["price", "prev_close", "gap_pct", "live_pct", "since_open_pct",
+                for sym, r in zip(f.index, f[["open", "price", "prev_close", "gap_pct", "live_pct", "since_open_pct",
                                               "volume", "rvol_live", "prob", "liquid"]].itertuples(index=False)):
                     name, exch = self._name(sym)
-                    rows.append({"s": sym, "n": name, "x": exch, "p": r.price, "pc": r.prev_close, "g": r.gap_pct,
+                    rows.append({"s": sym, "n": name, "x": exch, "op": r.open, "p": r.price, "pc": r.prev_close,
+                                 "g": r.gap_pct,
                                  "l": r.live_pct, "o": r.since_open_pct, "v": r.volume, "r": r.rvol_live,
                                  "pr": r.prob, "lq": bool(r.liquid)})
             payload = {"status": "ok", "phase": "", "error": None, "all": _clean(rows), "top": _records(top),
@@ -183,6 +184,27 @@ class DashboardState:
             return self.payload
 
 
+CSV_COLUMNS = [("s", "symbol"), ("n", "company"), ("x", "exchange"), ("op", "open_price"), ("p", "current_price"),
+               ("pc", "prev_close"), ("g", "gap_pct"), ("l", "live_pct_vs_prev_close"), ("o", "since_open_pct"),
+               ("v", "volume"), ("r", "rel_volume"), ("pr", "ai_prob"), ("lq", "liquid")]
+
+
+def all_stocks_csv(payload: dict) -> str:
+    """Every loaded stock as CSV (open + current price included), biggest live % gain first."""
+    import csv
+    import io
+
+    rows = sorted(payload.get("all") or [], key=lambda r: (r.get("l") is None, -(r.get("l") or 0)))
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([h for _, h in CSV_COLUMNS] + ["as_of"])
+    for r in rows:
+        vals = ["" if r.get(k) is None else (str(r[k]).lower() if isinstance(r[k], bool) else r[k])
+                for k, _ in CSV_COLUMNS]
+        w.writerow(vals + [payload.get("asof", "")])
+    return buf.getvalue()
+
+
 def _clean(rows: list[dict]) -> list[dict]:
     out = []
     for r in rows:
@@ -210,6 +232,17 @@ def _handler(state: DashboardState):
             path = self.path.split("?")[0]
             if path == "/api/scan":
                 self._send(200, json.dumps(state.snapshot()).encode(), "application/json")
+            elif path == "/download/all.csv":
+                snap = state.snapshot()
+                stamp = str(snap.get("asof", "")).replace(" IST", "").replace(":", "").replace(" ", "_")
+                body = ("﻿" + all_stocks_csv(snap)).encode("utf-8")   # BOM so Excel reads UTF-8 names
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="all_stocks_{stamp or "latest"}.csv"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif path in ("/", "/index.html"):
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             else:
@@ -264,10 +297,10 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 
 <h2>Technical market scan <span class="mut" id="techcnt"></span></h2>
 <div class="mut">Daily EMA20/EMA50, RSI14, MACD, ATR14, momentum and turnover. Technical Score is a transparent rules-based score, not an AI prediction. Live prices reuse the main scanner's cached quotes.</div>
-<div class="scroll"><table id="tech"><thead><tr><th class="l">Symbol</th><th>Exch</th><th>Price</th><th>Price source</th><th>Avg turnover (₹)</th><th>Trend</th><th>RSI</th><th>MACD</th><th>ATR</th><th>Technical score</th><th>Signal alignment</th><th>Risk</th><th>Momentum</th></tr></thead><tbody></tbody></table></div>
+<div class="scroll"><table id="tech"><thead><tr><th class="l">Symbol</th><th>Exch</th><th>Open</th><th>Current price</th><th>Price source</th><th>Avg turnover (₹)</th><th>Trend</th><th>RSI</th><th>MACD</th><th>ATR</th><th>Technical score</th><th>Signal alignment</th><th>Risk</th><th>Momentum</th></tr></thead><tbody></tbody></table></div>
 
 <h2>AI top picks <span class="mut">(liquid stocks only: price above Rs 20 and enough turnover; ranked by model probability, gap and volume)</span></h2>
-<div class="scroll" style="max-height:none"><table id="t"><thead><tr><th>#</th><th class="l">Symbol</th><th>Price</th><th>Gap</th><th>Live vs prev close</th><th>Since open</th><th>AI prob</th><th>Rel. volume</th><th>Flag</th></tr></thead><tbody></tbody></table></div>
+<div class="scroll" style="max-height:none"><table id="t"><thead><tr><th>#</th><th class="l">Symbol</th><th>Open</th><th>Current price</th><th>Gap</th><th>Live vs prev close</th><th>Since open</th><th>AI prob</th><th>Rel. volume</th><th>Flag</th></tr></thead><tbody></tbody></table></div>
 
 <h2>All stocks <span class="mut" id="cnt"></span></h2>
 <div class="ctl">
@@ -277,6 +310,8 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
  <label><input type="checkbox" id="liq"> liquid only</label>
  <label><input type="checkbox" id="up"> gainers only</label>
  <span class="mut">Click a column heading to sort. Default: biggest % gain first.</span>
+ <button id="csvv" type="button">Download CSV (this view)</button>
+ <a id="csva" href="/download/all.csv" download>Download CSV (all stocks)</a>
 </div>
 <div class="scroll"><table id="w"><thead><tr id="hr"></tr></thead><tbody></tbody></table></div>
 
@@ -284,8 +319,8 @@ td.l,th.l{text-align:left}.sym{font-weight:600}.up{color:var(--up)}.dn{color:var
 <div class="scroll" style="max-height:none"><table id="wl"><thead><tr><th class="l">Symbol</th><th>Last</th><th>Day</th><th>Since added</th><th class="l">Added</th><th class="l">Why</th></tr></thead><tbody></tbody></table></div>
 <p class="mut">Technical Score is a rules-based composite (trend, MACD, RSI, momentum and liquidity); signal alignment is the percentage of four checks that pass, not a calibrated probability. It is separate from the trained gap-up model. Rank = 50% model probability + 30% gap size + 20% volume. AI probability is trained on liquid stocks, so treat it as unreliable for tiny illiquid names. Research tool, not investment advice; Yahoo data can be delayed.</p>
 <script>
-const COLS=[['n','Company','l'],['s','Symbol','l'],['x','Exch','l'],['p','Price'],['pc','Prev close'],['g','Gap %'],['l','Live %'],['o','Since open %'],['v','Volume'],['r','Rel. vol'],['pr','AI prob']];
-let D={all:[],top:[],watchlist:[]},sortKey='l',sortDir=-1,DEMO=false,refresh=30,last=Date.now();
+const COLS=[['n','Company','l'],['s','Symbol','l'],['x','Exch','l'],['op','Open'],['p','Current price'],['pc','Prev close'],['g','Gap %'],['l','Live %'],['o','Since open %'],['v','Volume'],['r','Rel. vol'],['pr','AI prob']];
+let VIEW=[],D={all:[],top:[],watchlist:[]},sortKey='l',sortDir=-1,DEMO=false,refresh=30,last=Date.now();
 const $=id=>document.getElementById(id);
 const f=(v,d=2)=>v==null||isNaN(v)?'-':Number(v).toFixed(d);
 const pct=v=>v==null||isNaN(v)?'<td>-</td>':`<td class="${v>=0?'up':'dn'}">${v>=0?'+':''}${Number(v).toFixed(2)}%</td>`;
@@ -299,9 +334,9 @@ function renderAll(){
  if($('liq').checked)r=r.filter(x=>x.lq);if($('up').checked)r=r.filter(x=>x.l>0);
  const k=sortKey,d=sortDir;
  r=[...r].sort((a,b)=>{const x=a[k],y=b[k];if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;return typeof x==='string'?d*x.localeCompare(y):d*(x-y)});
- const tot=r.length;if(n)r=r.slice(0,n);
+ const tot=r.length;if(n)r=r.slice(0,n);VIEW=r;
  $('cnt').textContent=`showing ${r.length} of ${tot} matching (${D.all.length} loaded)`;
- $('w').querySelector('tbody').innerHTML=r.length?r.map((x,i)=>`<tr class="${x.lq?'':'dim'}"><td>${i+1}</td><td class="l">${(x.n||'').slice(0,34)}</td><td class="l sym">${sym(x.s)}</td><td class="l">${x.x}</td><td>${f(x.p)}</td><td>${f(x.pc)}</td>${pct(x.g)}${pct(x.l)}${pct(x.o)}<td>${vol(x.v)}</td><td>${f(x.r)}x</td><td>${f(x.pr)}</td></tr>`).join(''):'<tr><td colspan="12" class="l mut">Nothing to show yet.</td></tr>'}
+ $('w').querySelector('tbody').innerHTML=r.length?r.map((x,i)=>`<tr class="${x.lq?'':'dim'}"><td>${i+1}</td><td class="l">${(x.n||'').slice(0,34)}</td><td class="l sym">${sym(x.s)}</td><td class="l">${x.x}</td><td>${f(x.op)}</td><td>${f(x.p)}</td><td>${f(x.pc)}</td>${pct(x.g)}${pct(x.l)}${pct(x.o)}<td>${vol(x.v)}</td><td>${f(x.r)}x</td><td>${f(x.pr)}</td></tr>`).join(''):'<tr><td colspan="13" class="l mut">Nothing to show yet.</td></tr>'}
 async function load(){
  try{const d=await (await fetch('/api/scan')).json();
   if(d.asof!==D.asof){D=d;DEMO=!!d.demo;refresh=d.refresh||30;last=Date.now();
@@ -311,15 +346,22 @@ async function load(){
    $('load').style.display=d.status==='loading'?'block':'none';$('load').textContent=d.phase||'';
    const q=d.quality||{};$('mq').style.display=q.text?'block':'none';$('mq').textContent=q.text||'';
    $('meta').textContent=`${d.symbols} symbols (NSE+BSE) · live data for ${d.loaded??0}${d.no_history?` (${d.no_history} skipped: under 80 days of history)`:''} · source: ${d.provider} · model: ${d.model} · recording ${d.recorded_today??0} price points today · cycle ${d.cycle} took ${d.cycle_s}s (re-fetched ${d.fetched??0}: ${d.hot??0} top movers + rotating slice)`;
+   const OP={};(d.all||[]).forEach(x=>{OP[x.s]=x.op});
    const tr=d.technical_rows||[];
    $('techcnt').textContent=`(${tr.length} stocks)`;
-   $('tech').querySelector('tbody').innerHTML=tr.length?tr.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${r.exchange}</td><td>${f(r.price)}</td><td>${r.price_source}</td><td>${vol(r.avg_turnover)}</td><td class="${r.trend==='Bullish'?'up':r.trend==='Bearish'?'dn':''}">${r.trend}</td><td>${f(r.rsi)}</td><td>${f(r.macd,4)}</td><td>${f(r.atr)}</td><td>${r.technical_score}</td><td>${r.signal_alignment_pct}%</td><td>${r.risk_band}</td>${pct(r.momentum_pct)}</tr>`).join(''):'<tr><td colspan="13" class="l mut">Technical scan is not available yet.</td></tr>';
+   $('tech').querySelector('tbody').innerHTML=tr.length?tr.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${r.exchange}</td><td>${f(OP[r.symbol])}</td><td>${f(r.price)}</td><td>${r.price_source}</td><td>${vol(r.avg_turnover)}</td><td class="${r.trend==='Bullish'?'up':r.trend==='Bearish'?'dn':''}">${r.trend}</td><td>${f(r.rsi)}</td><td>${f(r.macd,4)}</td><td>${f(r.atr)}</td><td>${r.technical_score}</td><td>${r.signal_alignment_pct}%</td><td>${r.risk_band}</td>${pct(r.momentum_pct)}</tr>`).join(''):'<tr><td colspan="14" class="l mut">Technical scan is not available yet.</td></tr>';
    if(d.technical_error){$('techcnt').textContent+=' · '+d.technical_error}
-   $('t').querySelector('tbody').innerHTML=(d.top||[]).length?d.top.map(r=>`<tr><td>${r.rank}</td><td class="l sym">${sym(r.symbol)}</td><td>${f(r.price)}</td>${pct(r.gap_pct)}${pct(r.live_pct)}${pct(r.since_open_pct)}<td>${f(r.prob)}</td><td>${f(r.rvol_live)}x</td><td><span class="b ${r.signal?'sig':''}">${r.signal?'SIGNAL':'watch'}</span></td></tr>`).join(''):'<tr><td colspan="9" class="l mut">No candidates yet (market not open, or still loading).</td></tr>';
+   $('t').querySelector('tbody').innerHTML=(d.top||[]).length?d.top.map(r=>`<tr><td>${r.rank}</td><td class="l sym">${sym(r.symbol)}</td><td>${f(r.open)}</td><td>${f(r.price)}</td>${pct(r.gap_pct)}${pct(r.live_pct)}${pct(r.since_open_pct)}<td>${f(r.prob)}</td><td>${f(r.rvol_live)}x</td><td><span class="b ${r.signal?'sig':''}">${r.signal?'SIGNAL':'watch'}</span></td></tr>`).join(''):'<tr><td colspan="10" class="l mut">No candidates yet (market not open, or still loading).</td></tr>';
    $('wl').querySelector('tbody').innerHTML=(d.watchlist||[]).length?d.watchlist.map(r=>`<tr><td class="l sym">${sym(r.symbol)}</td><td>${f(r.last)}</td>${pct(r['day_%'])}${pct(r['since_added_%'])}<td class="l">${r.added}</td><td class="l mut">${r.reason}</td></tr>`).join(''):'<tr><td colspan="6" class="l mut">Empty. Flagged signals are added automatically.</td></tr>';
    renderAll();}
  }catch(x){$('err').style.display='block';$('err').textContent='Cannot reach the dashboard server: '+x}
 }
+const q2=v=>{v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+$('csvv').onclick=()=>{const H=['symbol','company','exchange','open_price','current_price','prev_close','gap_pct','live_pct_vs_prev_close','since_open_pct','volume','rel_volume','ai_prob','liquid','as_of'];
+ const L=[H.join(',')].concat(VIEW.map(x=>[x.s,x.n,x.x,x.op,x.p,x.pc,x.g,x.l,x.o,x.v,x.r,x.pr,x.lq,D.asof].map(q2).join(',')));
+ const b=new Blob(['\ufeff'+L.join('\r\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');
+ a.href=URL.createObjectURL(b);a.download='stocks_view_'+String(D.asof||'').replace(' IST','').replace(/[: ]/g,(c)=>c===' '?'_':'')+'.csv';
+ document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
 ['ex','show','q','liq','up'].forEach(i=>$(i).addEventListener(i==='q'?'input':'change',renderAll));
 setInterval(()=>{const s=Math.max(0,Math.round(refresh-(Date.now()-last)/1000));$('next').textContent='next update ~'+s+'s'},1000);
 head();load();setInterval(load,5000);
