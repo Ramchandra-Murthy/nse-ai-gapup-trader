@@ -1,0 +1,6 @@
+# Extra packages for the AI agent (python -m trader_agent). The scanner itself only needs requirements.txt.
+-r requirements.txt
+litellm
+pydantic>=2
+python-dotenv
+tavily-python
