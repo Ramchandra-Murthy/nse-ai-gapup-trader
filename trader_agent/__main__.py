@@ -40,7 +40,7 @@ async def _chat(cfg: Config, verbose: bool = True):
     ctx = ExecutionContext()
     print(f"Analyst ready (model {model}). Ask about today's scan, the model, your paper trades. 'quit' to exit.\n")
     while True:
-        q = input("You: ").strip()
+        q = (await asyncio.to_thread(input, "You: ")).strip()
         if q.lower() in {"quit", "exit"}:
             break
         if q:
