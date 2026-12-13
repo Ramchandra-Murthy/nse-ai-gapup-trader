@@ -96,7 +96,7 @@ def fetch_intraday(symbol: str, date: Optional[str] = None) -> List[dict]:
         df = yf.Ticker(ticker).history(period="5d", interval="5m", auto_adjust=False)
     rows = []
     for ts, r in df.iterrows():
-        if any(v != v for v in (r["Open"], r["High"], r["Low"], r["Close"])):
+        if not all(math.isfinite(float(v)) for v in (r["Open"], r["High"], r["Low"], r["Close"])):
             continue
         ts = ts.tz_convert("Asia/Kolkata") if ts.tzinfo else ts
         rows.append({"date": ts.strftime("%Y-%m-%d"), "time": ts.strftime("%H:%M"),
@@ -121,7 +121,7 @@ def fetch_intraday_range(symbol: str, days: int = 30) -> dict:
                                    end=end.strftime("%Y-%m-%d"), interval="5m", auto_adjust=False)
     by_day: dict = {}
     for ts, r in df.iterrows():
-        if any(v != v for v in (r["Open"], r["High"], r["Low"], r["Close"])):
+        if not all(math.isfinite(float(v)) for v in (r["Open"], r["High"], r["Low"], r["Close"])):
             continue
         ts = ts.tz_convert("Asia/Kolkata") if ts.tzinfo else ts
         by_day.setdefault(ts.strftime("%Y-%m-%d"), []).append(
