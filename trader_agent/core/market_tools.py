@@ -3,6 +3,7 @@
 Analysis only. Nothing here places trades.
 """
 import csv
+import math
 from datetime import datetime
 from pathlib import Path
 
@@ -62,16 +63,16 @@ def get_gap_stats(symbol: str) -> str:
     if len(rows) < 3:
         return f"Not enough data for {symbol}"
     # Drop rows with no open price (incomplete/broken candles from the free data feed)
-    rows = [r for r in rows if r["open"] == r["open"]]
+    rows = [r for r in rows if math.isfinite(float(r["open"]))]
     if len(rows) < 3:
         return f"Not enough usable data for {symbol}"
     last, prev = rows[-1], rows[-2]
-    has_close = last["close"] == last["close"]  # False when close is NaN
-    hist = [r for r in rows[-21:-1] if r["volume"] == r["volume"]]
+    has_close = math.isfinite(float(last["close"]))
+    hist = [r for r in rows[-21:-1] if math.isfinite(float(r["volume"]))]
     avg_vol = sum(r["volume"] for r in hist) / len(hist) if hist else 0
     high20 = max(r["high"] for r in hist) if hist else float("nan")
     gap = (last["open"] - prev["close"]) / prev["close"] * 100
-    vol = f"{last['volume'] / avg_vol:.2f}x 20d avg" if avg_vol and last["volume"] == last["volume"] else "n/a"
+    vol = f"{last['volume'] / avg_vol:.2f}x 20d avg" if avg_vol and math.isfinite(float(last["volume"])) else "n/a"
     if has_close:
         day = (last["close"] - prev["close"]) / prev["close"] * 100
         tail = (f"last {last['close']:.2f} | day change {day:+.2f}% | "
