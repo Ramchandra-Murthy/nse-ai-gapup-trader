@@ -23,7 +23,7 @@ from nse_ai_trader.config import IST, Config
 
 from . import memory
 from .analyser_tools import build_tools, model_auc
-from .core import Agent, ExecutionContext, LlmClient, ToolResult
+from .core import Agent, ExecutionContext, LlmClient, ToolCall, ToolResult
 from .grounding import ungrounded_numbers
 
 WEAK_AUC = 0.55
@@ -76,9 +76,38 @@ def _evidence(ctx: ExecutionContext) -> List[str]:
     return ev
 
 
-def apply_policy(b: Briefing, auc: Optional[float]) -> List[str]:
+def _allowed(ctx: ExecutionContext, request: str) -> List[str]:
+    """Texts whose numbers are legitimate without being measurements: the user's request and tool arguments."""
+    out = [request]
+    for event in ctx.events:
+        for item in event.content:
+            if isinstance(item, ToolCall) and item.name != "final_answer":
+                out.append(json.dumps(item.arguments))
+    return out
+
+
+CRITICAL_TOOLS = {"model_quality", "latest_scan"}
+
+
+def failed_tools(ctx: ExecutionContext) -> List[tuple]:
+    """(tool name, message) for every tool call that raised an error (excluding final_answer validation retries)."""
+    out = []
+    for event in ctx.events:
+        for item in event.content:
+            if isinstance(item, ToolResult) and item.status == "error" and item.name != "final_answer":
+                out.append((item.name, str(item.content[0])[:160] if item.content else ""))
+    return out
+
+
+def apply_policy(b: Briefing, auc: Optional[float], failures: Optional[List[tuple]] = None) -> List[str]:
     """Deterministic guardrails applied AFTER the LLM answered. Returns notes to show in the report."""
     notes = []
+    if failures:
+        notes.append("Tool calls that FAILED during this briefing (the evidence may be incomplete): " +
+                     "; ".join(f"{n}: {m}" for n, m in failures))
+        if any(n in CRITICAL_TOOLS for n, _ in failures):
+            b.model_confidence = "LOW"
+            notes.append("A critical tool failed, so confidence is forced to LOW.")
     if auc is None:
         notes.append("Model hold-out AUC is unknown (no trained model, or not measured): confidence forced to LOW.")
         b.model_confidence = "LOW"
@@ -101,7 +130,8 @@ async def make_briefing(cfg: Config, model_name: Optional[str] = None, request: 
     result = await agent.run(request, context=ctx, verbose=verbose)
     fixes = 0
     while isinstance(result.output, Briefing) and fixes < max_fixes:
-        bad = ungrounded_numbers(json.dumps(result.output.model_dump(), ensure_ascii=False), _evidence(ctx))
+        bad = ungrounded_numbers(json.dumps(result.output.model_dump(), ensure_ascii=False), _evidence(ctx),
+                                 _allowed(ctx, request))
         if not bad:
             break
         fixes += 1
@@ -113,8 +143,9 @@ async def make_briefing(cfg: Config, model_name: Optional[str] = None, request: 
         text = f"# Briefing failed\n\nThe agent did not produce a briefing: {result.output}"
         return {"markdown": text, "briefing": None, "ungrounded": [], "fixes": fixes}
     b = result.output
-    still_bad = ungrounded_numbers(json.dumps(b.model_dump(), ensure_ascii=False), _evidence(ctx))
-    extras = apply_policy(b, model_auc(cfg))
+    still_bad = ungrounded_numbers(json.dumps(b.model_dump(), ensure_ascii=False), _evidence(ctx),
+                                   _allowed(ctx, request))
+    extras = apply_policy(b, model_auc(cfg), failed_tools(ctx))
     if still_bad:
         extras.append("Numbers NOT found in any tool output (verify before relying on them): " + ", ".join(still_bad))
     elif fixes:

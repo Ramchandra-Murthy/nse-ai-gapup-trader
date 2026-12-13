@@ -56,6 +56,12 @@ def main(argv=None):
     ap.add_argument("--symbols")
     ap.add_argument("--days", type=int, default=30)
     a = ap.parse_args(argv)
+    if a.command in ("run", "backfill", "sweep"):
+        from trader_agent.risk_policy import POLICY as P
+        print(f"Risk policy (central, human-edited only): capital Rs {P.capital:,.0f} | max risk/trade Rs "
+              f"{P.max_risk_per_trade:,.0f} incl. costs+slippage | max {P.max_trades_per_day} trades/day | "
+              f"shorts {'ON' if P.allow_short else 'OFF'} | leverage {P.max_leverage}x | costs {P.cost_pct}% round trip "
+              f"+ {P.slippage_pct}% slippage/side\n")
     if a.command == "run":
         symbols = [s.strip() for s in a.symbols.split(",")] if a.symbols else load_symbols()
         trades, msgs, added = run_session(symbols, a.date)

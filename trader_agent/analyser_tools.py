@@ -17,7 +17,7 @@ from . import memory
 from .core import tool
 from .core.market_tools import get_gap_stats
 from .core.builtin_tools import get_current_time, search_web
-from .core.paper_trading import journal_stats, read_journal_rows, run_paper_session
+from .core.paper_trading import journal_stats, read_journal_rows
 from .edge import scanner_edge
 
 
@@ -70,7 +70,7 @@ def build_tools(cfg: Config) -> List:
         if f is None:
             return "No scan files yet. Run: python -m nse_ai_trader scan (or the dashboard) first."
         df = pd.read_csv(f).head(max(1, int(top)))
-        lines = [f"Scan {_age_note(f, f.stem.split('_')[1])}"]
+        lines = [f"Scan {_age_note(f, f.stem.split('_')[1])}", f"candidates_shown: {len(df)}"]
         for _, r in df.iterrows():
             lines.append(f"#{int(r['rank'])} {r['symbol']} price {r['price']:.2f} gap {r['gap_pct']:.2f}% "
                          f"live {r['live_pct']:.2f}% since_open {r.get('since_open_pct', float('nan')):.2f}% "
@@ -133,7 +133,9 @@ def build_tools(cfg: Config) -> List:
         """How many days of intraday snapshots the dashboard has recorded (needed for the edge study)."""
         from nse_ai_trader.recorder import SnapshotRecorder
         s = SnapshotRecorder(cfg).summary()
-        return s.to_string(index=False) if len(s) else "No snapshots recorded yet."
+        if not len(s):
+            return "days_recorded: 0. No snapshots recorded yet."
+        return f"days_recorded: {len(s)}\n" + s.to_string(index=False)
 
     @tool
     def scanner_edge_study(entry: str = "09:45", top_n: int = 10, min_gap_pct: float = 0.5) -> str:
@@ -158,4 +160,13 @@ def build_tools(cfg: Config) -> List:
     return [model_quality, latest_scan, market_snapshot, watchlist_status, signal_track_record, go_live_readiness,
             recorded_days, scanner_edge_study, recall_notes, save_note,
             get_gap_stats, search_web, get_current_time,
-            run_paper_session, journal_stats, read_journal_rows]
+            journal_stats, read_journal_rows]
+
+
+# The research agent's complete toolset. Anything that writes or executes is deliberately absent: paper trades are
+# journaled only by the human-run CLI (python -m trader_agent paper ...). `save_note` writes only the agent's own
+# memory file. tests/test_agent.py fails if a tool is added here without being listed.
+ALLOWED_TOOL_NAMES = {
+    "model_quality", "latest_scan", "market_snapshot", "watchlist_status", "signal_track_record",
+    "go_live_readiness", "recorded_days", "scanner_edge_study", "recall_notes", "save_note",
+    "get_gap_stats", "search_web", "get_current_time", "journal_stats", "read_journal_rows"}

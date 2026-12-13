@@ -18,9 +18,9 @@ from nse_ai_trader.features import build_panel
 from nse_ai_trader.model import GapModel
 from nse_ai_trader.recorder import SnapshotRecorder
 from trader_agent import memory
-from trader_agent.analyser_tools import build_tools, model_auc
-from trader_agent.analyst import Briefing, apply_policy, make_briefing
-from trader_agent.core import ExecutionContext, LlmClient, LlmResponse, Message, ToolCall, ToolResult
+from trader_agent.analyser_tools import ALLOWED_TOOL_NAMES, build_tools, model_auc
+from trader_agent.analyst import Briefing, apply_policy, failed_tools, make_briefing
+from trader_agent.core import Agent, Event, ExecutionContext, LlmClient, LlmResponse, Message, ToolCall, ToolResult
 from trader_agent.edge import scanner_edge
 from trader_agent.grounding import ungrounded_numbers
 
@@ -40,22 +40,30 @@ def call(tool, **kw):
 
 
 class Grounding(unittest.TestCase):
-    EVIDENCE = ["RELIANCE price 1274.00 gap -0.38% prob 0.2914 rvol 1.59", "2026-12-11 09:45 holdout auc=0.5412"]
+    EVIDENCE = ["RELIANCE price 1274.00 gap -0.38% prob 0.2914 rvol 1.59", "2026-12-11 09:45 holdout auc=0.5412",
+                "days_recorded: 3"]
 
     def test_supported_numbers_pass(self):
-        ans = "RELIANCE at 1274 gapped down 0.38% (gap -0.4%), prob 0.29, AUC 0.54, top 3 picks, 5 days, on 2026-12-11 at 09:45"
+        ans = "RELIANCE at 1274 gapped down 0.38% (gap -0.4%), prob 0.29, AUC 0.54, 3 days recorded, on 2026-12-11 at 09:45"
         self.assertEqual(ungrounded_numbers(ans, self.EVIDENCE), [])
 
     def test_invented_numbers_flagged(self):
         bad = ungrounded_numbers("RELIANCE target 1350 and gap 2.75%, volume 1.59x", self.EVIDENCE)
         self.assertEqual(bad, ["1350", "2.75"])
 
+    def test_small_whole_numbers_are_NOT_exempt(self):
+        # review finding: an invented "15 recorded days" used to slip through as a "small integer"
+        self.assertEqual(ungrounded_numbers("Based on 15 recorded days and top 7 picks", self.EVIDENCE), ["15", "7"])
+
+    def test_request_and_tool_arguments_are_allowed(self):
+        self.assertEqual(ungrounded_numbers("Showing the top 5 picks", self.EVIDENCE, allowed=['{"top": 5}']), [])
+
     def test_tickers_with_digits_ignored(self):
         self.assertEqual(ungrounded_numbers("360ONE and 3IINFOLTD look odd", []), [])
 
 
 class Edge(unittest.TestCase):
-    def snaps(self, n_days, picks_better=True):
+    def snaps(self, n_days, picks_better=True, edge=0.010):
         rng = np.random.default_rng(1)
         rows = []
         for d in range(n_days):
@@ -64,7 +72,7 @@ class Edge(unittest.TestCase):
             for i in range(20):
                 top = i < 10
                 prob = 0.6 - i * 0.001 if top else 0.4
-                r = (0.010 if (top and picks_better) else -0.002) + noise + rng.normal(0, 0.002)
+                r = (edge if (top and picks_better) else -0.002) + noise + rng.normal(0, 0.002)
                 for minute, last in ((585, 100.0), (915, 100.0 * (1 + r))):
                     rows.append({"date": day, "minute": minute, "symbol": f"S{i}.NS", "open": 100.0, "last": last,
                                  "volume": 1e6, "prev_close": 99.0, "prob": prob})
@@ -75,7 +83,30 @@ class Edge(unittest.TestCase):
         self.assertEqual(s["days"], 25)
         self.assertGreater(s["avg_diff_%"], 0.5)
         self.assertGreater(s["t_stat"], 2)
-        self.assertIn("beat", s["verdict"])
+        self.assertIn("Picks beat", s["verdict"])
+
+    def test_reports_median_ci_and_halves(self):
+        _, s = scanner_edge(self.snaps(25, True), Config())
+        for k in ("median_diff_%", "ci95_diff_%", "first_half_diff_%", "second_half_diff_%", "valid_days"):
+            self.assertIn(k, s)
+        self.assertGreater(s["ci95_diff_%"][0], 0)
+        self.assertGreater(s["first_half_diff_%"], 0)
+        self.assertGreater(s["second_half_diff_%"], 0)
+
+    def test_edge_in_only_one_half_is_not_called_robust(self):
+        a = self.snaps(13, True, edge=0.012)            # picks clearly better ...
+        b = self.snaps(12, True, edge=-0.004)           # ... then worse than the baseline
+        b["date"] = b["date"] + pd.Timedelta(days=100)
+        _, s = scanner_edge(pd.concat([a, b], ignore_index=True), Config())
+        self.assertNotIn("Picks beat", s["verdict"])
+
+    def test_liquidity_uses_cumulative_volume_not_one_noisy_row(self):
+        df = self.snaps(3, True)
+        early = df[df["minute"] == 585].copy()
+        early["minute"] = 575                            # 09:35: big cumulative volume already traded
+        df.loc[df["minute"] == 585, "volume"] = 10.0     # 09:45 row has a feed glitch (volume dip)
+        _, s = scanner_edge(pd.concat([early, df], ignore_index=True), Config())
+        self.assertEqual(s["days"], 3)                   # still eligible thanks to the running-max volume
 
     def test_no_edge_reported_when_none(self):
         _, s = scanner_edge(self.snaps(25, False), Config())
@@ -142,6 +173,29 @@ class WithData(unittest.TestCase):
         rec.write(datetime(2026, 12, 10, 15, 14, tzinfo=IST), rows.assign(last=100.5))
         out = call(tools_by_name(self.cfg)["scanner_edge_study"])
         self.assertIn("anecdotal", out)
+
+    def test_research_agent_toolset_is_read_only_allowlist(self):
+        names = {t.name for t in build_tools(self.cfg)}
+        self.assertEqual(names, ALLOWED_TOOL_NAMES)
+        for forbidden in ("run_paper_session", "write_file", "read_file", "list_files", "calculator"):
+            self.assertNotIn(forbidden, names)
+
+    def test_briefing_schema_has_no_title_noise_for_providers(self):
+        a = Agent(model=LlmClient("x"), tools=[], output_type=Briefing)
+        d = [t for t in a.tools if t.name == "final_answer"][0].tool_definition
+        self.assertNotIn('"title"', str(d).replace("'", '"'))
+
+    def test_failed_tools_are_reported_and_critical_failure_forces_low(self):
+        ctx = ExecutionContext()
+        ctx.add_event(Event(execution_id=ctx.execution_id, author="analyst", content=[
+            ToolResult(tool_call_id="1", name="latest_scan", status="error", content=["Error: EmptyDataError"]),
+            ToolResult(tool_call_id="2", name="final_answer", status="error", content=["validation"]),
+            ToolResult(tool_call_id="3", name="search_web", status="success", content=["ok"])]))
+        self.assertEqual([n for n, _ in failed_tools(ctx)], ["latest_scan"])   # final_answer retries are not failures
+        b = Briefing(headline="x", model_confidence="HIGH", picks=[], data_quality=[], risks=[], lessons=[])
+        notes = apply_policy(b, 0.70, failed_tools(ctx))                          # strong model, but evidence missing
+        self.assertEqual(b.model_confidence, "LOW")
+        self.assertTrue(any("FAILED" in n for n in notes))
 
     def test_policy_forces_low_confidence_on_weak_model(self):
         b = Briefing(headline="x", model_confidence="HIGH", picks=[], data_quality=[], risks=[], lessons=[])

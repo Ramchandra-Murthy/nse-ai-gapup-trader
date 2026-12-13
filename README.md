@@ -142,6 +142,7 @@ pip install -r requirements-agent.txt                 # litellm, pydantic, pytho
 copy .env.example .env     # Windows  (Mac/Linux: cp)   then put MODEL and your API key in .env (never commit it)
 python -m trader_agent brief                          # morning briefing -> data/briefings/<date>.md
 python -m trader_agent chat                           # ask it things; it uses the same tools
+python -m trader_agent selftest                       # LIVE check on your PC: LLM tool calling + structured output + Yahoo data
 python -m trader_agent edge --entry 09:45             # no LLM: do the model's top picks beat ALL liquid gap-ups?
 python -m trader_agent paper backfill --days 30       # ORB+VWAP paper-trading replay (simulation); also run|sweep|stats|review
 ```
@@ -157,6 +158,18 @@ What makes it more than a chatbot:
 * **Evidence-based about the scanner itself:** `edge` compares the model's top-N picks with buying all liquid gap-ups, net of costs,
   per recorded day (needs the dashboard's snapshots; under 20 days is anecdotal).
 * **Memory:** flagged names and notes are kept in `data/agent_memory.json` for next time.
+* **Read-only research agent:** its complete toolset is an allowlist (`ALLOWED_TOOL_NAMES`, enforced by a test). It has no
+  file-writing, journal-writing or order tools; its only write is its own memory notes. Tool failures are listed in the
+  briefing and a failed critical tool forces LOW confidence.
+
+### Paper-trading risk policy (`trader_agent/risk_policy.py`)
+
+One central policy governs every paper trade; neither the LLM nor a strategy variant can loosen it (callers can only
+tighten it). Defaults: capital Rs 10,000; at most Rs 100 risked per trade **including costs and slippage**; at most
+**2 trades per day across all symbols** (taken in the order they trigger, never chosen by outcome); capital shared while
+trades overlap; no shorting; no leverage; costs 0.10% round trip plus 0.03% slippage per side (estimates: check your broker's
+contract note). Stops that are gapped through fill at the open, so a real loss can exceed the Rs 100 sizing budget. To change
+the policy, create `data/risk_policy.json` yourself, e.g. `{"capital": 20000, "max_risk_per_trade": 150}`.
 
 Offline tests (no internet, no API key): `python -m unittest discover -s tests -v`.
 

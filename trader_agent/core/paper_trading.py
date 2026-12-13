@@ -8,8 +8,11 @@ Rules (all configurable in Config):
   * Stop = opposite side of the OR (trade skipped if that is wider than max_stop_pct).
   * Target = rr x risk. Forced exit at exit_time. If stop and target are both touched
     in the same candle we assume the STOP was hit first (conservative).
-  * Position size: risk_pct of capital / risk per share, capped by capital x max_leverage.
-  * Costs: cost_pct of traded value per round trip (brokerage, taxes, slippage estimate).
+  * Position size, costs, shorting, trades per day: decided by trader_agent.risk_policy (Rs 10,000 capital,
+    Rs 100 max risk incl. costs and slippage, 2 trades/day across symbols, no shorts by default). A Config can only
+    make the policy stricter, never looser.
+  * Fills: adverse slippage on entry and on stop/time exits; a stop that is gapped through fills at the worse of
+    stop and open.
 """
 import csv
 import math
@@ -18,24 +21,58 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
 
+from .. import risk_policy as rp
 from .builtin_tools import WORKSPACE, _safe_path
 from .tools import tool
 
 
 @dataclass
 class Config:
-    capital: float = 100000.0
-    risk_pct: float = 1.0
-    max_leverage: float = 1.0
+    # --- risk: defaults come from the central policy; callers can only tighten them (see _effective) ---
+    capital: float = rp.POLICY.capital
+    risk_pct: float = 1.0                       # % of capital; the Rs cap below usually binds first
+    max_risk: float = rp.POLICY.max_risk_per_trade
+    max_trades_per_day: int = rp.POLICY.max_trades_per_day
+    max_leverage: float = rp.POLICY.max_leverage
+    slippage_pct: float = rp.POLICY.slippage_pct
+    # --- strategy ---
     or_candles: int = 3
     rr: float = 1.5
-    max_stop_pct: float = 2.0
-    cost_pct: float = 0.05
+    max_stop_pct: float = rp.POLICY.max_stop_pct
+    cost_pct: float = rp.POLICY.cost_pct
     last_entry_time: str = "14:30"
     exit_time: str = "15:15"
-    allow_short: bool = True
+    allow_short: bool = rp.POLICY.allow_short
     breakeven: bool = False
     breakeven_trigger_r: float = 1.0
+
+
+def _effective(cfg: Config) -> rp.RiskPolicy:
+    """The policy actually applied: the central POLICY, made stricter (never looser) by cfg."""
+    P = rp.POLICY
+    return rp.RiskPolicy(
+        capital=min(cfg.capital, P.capital),
+        max_risk_per_trade=min(cfg.max_risk, cfg.capital * cfg.risk_pct / 100, P.max_risk_per_trade),
+        max_trades_per_day=min(cfg.max_trades_per_day, P.max_trades_per_day),
+        max_leverage=min(cfg.max_leverage, P.max_leverage),
+        allow_short=cfg.allow_short and P.allow_short,
+        max_stop_pct=min(cfg.max_stop_pct, P.max_stop_pct),
+        cost_pct=max(cfg.cost_pct, P.cost_pct),
+        slippage_pct=max(cfg.slippage_pct, P.slippage_pct)).validate()
+
+
+def apply_day_limits(trades: List[dict], cfg: Config):
+    """Portfolio-wide limits per day (max trades/day, shared capital). Returns (accepted, rejection messages)."""
+    pol = _effective(cfg)
+    by_day: dict = {}
+    for t in trades:
+        by_day.setdefault(t["date"], []).append(t)
+    accepted, rejected = [], []
+    for day in sorted(by_day):
+        a, r = rp.select_day_trades(by_day[day], pol)
+        accepted.extend(a)
+        rejected.extend(r)
+    return accepted, rejected
 
 
 JOURNAL_FIELDS = ["date", "symbol", "side", "entry_time", "entry", "stop", "target", "qty",
@@ -117,7 +154,10 @@ def backfill(symbols: List[str], days: int = 30, cfg: Config = None):
             if t:
                 trades.append(t)
                 n += 1
-        msgs.append(f"{s}: {len(by_day)} day(s) of data, {n} trade(s)")
+        msgs.append(f"{s}: {len(by_day)} day(s) of data, {n} setup(s)")
+    trades, rejected = apply_day_limits(trades, cfg)
+    msgs.append(f"{len(trades)} trade(s) kept after the {_effective(cfg).max_trades_per_day}-trades/day and "
+                f"capital limits ({len(rejected)} skipped)")
     added = append_trades(trades)
     return trades, msgs, added
 
@@ -215,6 +255,7 @@ def sweep_parameters(symbols: List[str], days: int = 30):
             trade = simulate_day(symbol, candles, config)
             if trade:
                 out.append(trade)
+        out, _ = apply_day_limits(out, config)
         return sorted(out, key=lambda t: (t["date"], t["symbol"]))
 
     scored = []
@@ -305,7 +346,9 @@ def sweep_parameters(symbols: List[str], days: int = 30):
     return summary, messages
 
 def simulate_day(symbol: str, candles: List[dict], cfg: Config = Config()) -> Optional[dict]:
-    """Run the ORB+VWAP rules on one day of candles. Returns a trade dict or None."""
+    """Run the ORB+VWAP rules on one day of candles for ONE symbol. Returns a trade dict or None.
+    Portfolio limits (trades per day across symbols, shared capital) are applied afterwards by apply_day_limits."""
+    pol = _effective(cfg)
     if len(candles) <= cfg.or_candles + 1:
         return None
     or_part = candles[:cfg.or_candles]
@@ -329,21 +372,21 @@ def simulate_day(symbol: str, candles: List[dict], cfg: Config = Config()) -> Op
         if c["close"] > or_high and c["close"] > vwaps[i]:
             side, entry_idx = "LONG", i + 1
             break
-        if cfg.allow_short and c["close"] < or_low and c["close"] < vwaps[i]:
+        if pol.allow_short and c["close"] < or_low and c["close"] < vwaps[i]:
             side, entry_idx = "SHORT", i + 1
             break
     if side is None:
         return None
 
     direction = 1 if side == "LONG" else -1
-    entry = candles[entry_idx]["open"]
+    slip = pol.slippage_pct / 100
+    entry = candles[entry_idx]["open"] * (1 + direction * slip)          # adverse fill
     stop = or_low if side == "LONG" else or_high
     risk = (entry - stop) * direction
-    if risk <= 0 or risk / entry * 100 > cfg.max_stop_pct:
+    if risk <= 0 or risk / entry * 100 > pol.max_stop_pct:
         return None  # stop on wrong side of entry (gap through range) or too wide
     target = entry + direction * cfg.rr * risk
-    qty = math.floor(min(cfg.capital * cfg.risk_pct / 100 / risk,
-                         cfg.capital * cfg.max_leverage / entry))
+    qty = rp.size_position(entry, risk, pol)    # risk incl. costs + slippage <= max risk; notional <= capital
     if qty < 1:
         return None
 
@@ -358,7 +401,9 @@ def simulate_day(symbol: str, candles: List[dict], cfg: Config = Config()) -> Op
         stop_hit = c["low"] <= active_stop if side == "LONG" else c["high"] >= active_stop
         target_hit = c["high"] >= target if side == "LONG" else c["low"] <= target
         if stop_hit:  # checked first: conservative when stop and target touch same candle
-            exit_price, exit_time, reason = active_stop, c["time"], (
+            # a candle that OPENS beyond the stop fills at the open (gap through the stop), not at the stop
+            fill = min(active_stop, c["open"]) if side == "LONG" else max(active_stop, c["open"])
+            exit_price, exit_time, reason = fill, c["time"], (
                 "breakeven" if breakeven_active else "stop"
             )
             break
@@ -376,8 +421,10 @@ def simulate_day(symbol: str, candles: List[dict], cfg: Config = Config()) -> Op
         last = candles[-1]
         exit_price, exit_time, reason = last["close"], last["time"], "end_of_data"
 
+    if reason != "target":   # limit-order target fills at its price; every other exit gives up slippage
+        exit_price = exit_price * (1 - direction * slip)
     gross = (exit_price - entry) * direction * qty
-    costs = (entry + exit_price) * qty * cfg.cost_pct / 100
+    costs = (entry + exit_price) / 2 * qty * pol.cost_pct / 100     # cost_pct is a ROUND-TRIP percentage
     net = gross - costs
     return {"date": candles[0]["date"], "symbol": symbol.upper(), "side": side,
             "entry_time": candles[entry_idx]["time"], "entry": round(entry, 2),
@@ -457,6 +504,8 @@ def run_session(symbols: List[str], date: Optional[str] = None, cfg: Config = Co
             trades.append(t)
         else:
             msgs.append(f"{s} ({candles[0]['date']}): no valid ORB+VWAP setup")
+    trades, rejected = apply_day_limits(trades, cfg)
+    msgs.extend(rejected)
     added = append_trades(trades)
     return trades, msgs, added
 

@@ -8,7 +8,12 @@ model is trained on and the scanner ranks):
   picks     the `top_n` gap-ups with the highest model probability
 
 The paired daily difference (picks - baseline) and its t-statistic say whether the model's ranking helps.
-Fewer than ~20 recorded days is anecdotal. Pure pandas: no network, no LLM.
+Liquidity is judged on CUMULATIVE traded value at entry (last price x the day's running-maximum volume, which also
+tolerates the occasional volume dip in Yahoo's feed). Both baskets use exactly the same eligible stocks.
+
+A positive t-statistic alone is not an edge. The verdict says "beat" only with >= 20 days AND t > 2 AND the 95%
+confidence interval of the mean daily excess above zero AND a positive excess in BOTH chronological halves (the weaker half at least a quarter of the overall mean).
+Pure pandas: no network, no LLM.
 """
 from __future__ import annotations
 
@@ -35,11 +40,13 @@ def scanner_edge(snaps: pd.DataFrame, cfg: Config, entry: str = "09:45", exit_: 
     if snaps is None or snaps.empty:
         return pd.DataFrame(), {"days": 0, "verdict": "No snapshots recorded yet. Run the dashboard during market hours."}
     for day, d in snaps.groupby("date"):
+        d = d.sort_values("minute").copy()
+        d["vol_cum"] = d.groupby("symbol")["volume"].cummax()          # cumulative volume, robust to feed dips
         ent = d[(d["minute"] >= e0) & (d["minute"] <= e0 + 10)].sort_values("minute").groupby("symbol").first()
         ex = d[(d["minute"] <= x1) & (d["minute"] >= x1 - 20)].sort_values("minute").groupby("symbol").last()
         j = ent.join(ex[["last"]], rsuffix="_exit", how="inner").dropna(
             subset=["open", "prev_close", "last", "last_exit"])
-        j = j[(j["last"] >= cfg.min_price) & (j["last"] * j["volume"] >= min_turnover)]
+        j = j[(j["last"] >= cfg.min_price) & (j["last"] * j["vol_cum"] >= min_turnover)]
         j["gap"] = (j["open"] / j["prev_close"] - 1) * 100
         j = j[(j["gap"] >= min_gap_pct) & (j["gap"] <= cfg.max_gap_pct)]
         j["ret"] = j["last_exit"] / j["last"] - 1 - cost
@@ -54,19 +61,37 @@ def scanner_edge(snaps: pd.DataFrame, cfg: Config, entry: str = "09:45", exit_: 
         return daily, {"days": 0, "verdict": "Not enough liquid gap-ups with model probabilities on the recorded days."}
     daily["diff_%"] = daily["picks_%"] - daily["baseline_%"]
     n = len(daily)
-    sd = daily["diff_%"].std(ddof=1) if n > 1 else float("nan")
-    t = daily["diff_%"].mean() / (sd / math.sqrt(n)) if n > 1 and sd and sd == sd else float("nan")
+    diff = daily["diff_%"]
+    sd = diff.std(ddof=1) if n > 1 else float("nan")
+    t = diff.mean() / (sd / math.sqrt(n)) if n > 1 and sd and sd == sd else float("nan")
+    ci = (float("nan"), float("nan"))
+    if n > 1 and sd == sd:
+        try:
+            from scipy.stats import t as tdist
+            crit = float(tdist.ppf(0.975, n - 1))
+        except Exception:
+            crit = 1.96
+        half = crit * sd / math.sqrt(n)
+        ci = (diff.mean() - half, diff.mean() + half)
+    half_n = n // 2
+    first, second = (diff.iloc[:half_n].mean(), diff.iloc[half_n:].mean()) if n >= 2 else (float("nan"),) * 2
     if n < 20:
         verdict = (f"Only {n} recorded day(s): anecdotal. Do not conclude anything; keep the dashboard recording "
                    f"until there are at least 20 days.")
+    elif t == t and t > 2 and ci[0] > 0 and min(first, second) >= 0.25 * diff.mean() > 0:
+        verdict = ("Picks beat the all-gap-ups baseline: t-stat above 2, 95% interval above zero, positive in both "
+                   "halves. Still only a research result: costs, slippage and regime change can erase it.")
     elif t == t and t > 2:
-        verdict = "Picks beat the all-gap-ups baseline with t-stat above 2; still verify in both halves of the period."
+        verdict = ("Positive on average but NOT robust: the interval includes zero or the two chronological halves "
+                   "disagree. Do not treat as an edge.")
     else:
         verdict = "No evidence that the model's top picks beat simply buying all liquid gap-ups."
-    summary = {"days": n, "avg_baseline_%": round(daily["baseline_%"].mean(), 3),
-               "avg_picks_%": round(daily["picks_%"].mean(), 3),
-               "avg_diff_%": round(daily["diff_%"].mean(), 3),
+    r = lambda x: round(float(x), 3) if x == x else None
+    summary = {"valid_days": n, "days": n, "avg_baseline_%": r(daily["baseline_%"].mean()),
+               "avg_picks_%": r(daily["picks_%"].mean()), "avg_diff_%": r(diff.mean()),
+               "median_diff_%": r(diff.median()), "ci95_diff_%": (r(ci[0]), r(ci[1])),
                "t_stat": round(t, 2) if t == t else None,
-               "days_picks_beat_baseline": int((daily["diff_%"] > 0).sum()),
+               "first_half_diff_%": r(first), "second_half_diff_%": r(second),
+               "days_picks_beat_baseline": int((diff > 0).sum()),
                "entry": entry, "exit": exit_, "top_n": top_n, "min_gap_%": min_gap_pct, "verdict": verdict}
     return daily, summary

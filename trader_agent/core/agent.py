@@ -10,6 +10,15 @@ from .models import (ContentItem, Event, ExecutionContext, Message,
 from .tools import BaseTool, tool
 
 
+def _strip_titles(node):
+    """Pydantic adds 'title' to every property; some providers (Gemini) reject or ignore it. Remove recursively."""
+    if isinstance(node, dict):
+        return {k: _strip_titles(v) for k, v in node.items() if k != "title" or not isinstance(v, str)}
+    if isinstance(node, list):
+        return [_strip_titles(v) for v in node]
+    return node
+
+
 @dataclass
 class AgentResult:
     output: object
@@ -40,8 +49,7 @@ class Agent:
                 return schema_cls.model_validate(output)
 
             # Use the pydantic model's real schema so the LLM knows the exact fields
-            schema = schema_cls.model_json_schema()
-            schema.pop("title", None)
+            schema = _strip_titles(schema_cls.model_json_schema())
             final_answer._tool_definition = {
                 "type": "function",
                 "function": {

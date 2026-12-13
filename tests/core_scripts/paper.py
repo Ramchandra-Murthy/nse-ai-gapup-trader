@@ -2,7 +2,19 @@
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 import os, shutil, tempfile
 from trader_agent.core import paper_trading as pt
-from trader_agent.core.paper_trading import Config, simulate_day, compute_stats
+from trader_agent import risk_policy as rp
+from trader_agent.core.paper_trading import Config as _Config, simulate_day, compute_stats
+
+# These are RULE tests with round numbers, so use a loose test policy (Rs 1 lakh, Rs 1000 risk, shorts on, zero
+# costs). The REAL policy (Rs 10,000 / Rs 100 / 2 trades / no shorts) is tested in tests/test_risk_policy.py.
+rp.POLICY = rp.RiskPolicy(capital=100000, max_risk_per_trade=1000, max_trades_per_day=99, allow_short=True,
+                          max_stop_pct=5.0, cost_pct=0.0, slippage_pct=0.0)
+BIG = dict(capital=100000.0, max_risk=1000.0, max_trades_per_day=99, allow_short=True, max_stop_pct=5.0,
+           cost_pct=0.0, slippage_pct=0.0)
+
+
+def Config(**kw):
+    return _Config(**{**BIG, **kw})
 
 
 def mk(time, o, h, l, c, v=1000, date="2026-12-11"):
@@ -59,7 +71,7 @@ assert t["exit_reason"] == "time_exit" and t["exit_time"] >= "15:15", t
 
 # 7. costs reduce P&L
 d = day([(100, 102.5, 100, 102.2), (102, 107, 102, 106)])
-assert simulate_day("A", d, Config(max_stop_pct=5.0))["net_pnl"] < simulate_day("A", d, cfg)["net_pnl"]
+assert simulate_day("A", d, Config(cost_pct=0.05))["net_pnl"] < simulate_day("A", d, cfg)["net_pnl"]
 
 # 8. stats + journal dedupe
 s = compute_stats([{"date": "2026-12-01", "net_pnl": "100", "r_multiple": "1"},
