@@ -63,9 +63,9 @@ def scanner_edge(snaps: pd.DataFrame, cfg: Config, entry: str = "09:45", exit_: 
     n = len(daily)
     diff = daily["diff_%"]
     sd = diff.std(ddof=1) if n > 1 else float("nan")
-    t = diff.mean() / (sd / math.sqrt(n)) if n > 1 and sd and sd == sd else float("nan")
+    t = diff.mean() / (sd / math.sqrt(n)) if n > 1 and math.isfinite(sd) else float("nan")
     ci = (float("nan"), float("nan"))
-    if n > 1 and sd == sd:
+    if n > 1 and math.isfinite(sd):
         try:
             from scipy.stats import t as tdist
             crit = float(tdist.ppf(0.975, n - 1))
@@ -78,19 +78,19 @@ def scanner_edge(snaps: pd.DataFrame, cfg: Config, entry: str = "09:45", exit_: 
     if n < 20:
         verdict = (f"Only {n} recorded day(s): anecdotal. Do not conclude anything; keep the dashboard recording "
                    f"until there are at least 20 days.")
-    elif t == t and t > 2 and ci[0] > 0 and min(first, second) >= 0.25 * diff.mean() > 0:
+    elif math.isfinite(t) and t > 2 and ci[0] > 0 and min(first, second) >= 0.25 * diff.mean() > 0:
         verdict = ("Picks beat the all-gap-ups baseline: t-stat above 2, 95% interval above zero, positive in both "
                    "halves. Still only a research result: costs, slippage and regime change can erase it.")
-    elif t == t and t > 2:
+    elif math.isfinite(t) and t > 2:
         verdict = ("Positive on average but NOT robust: the interval includes zero or the two chronological halves "
                    "disagree. Do not treat as an edge.")
     else:
         verdict = "No evidence that the model's top picks beat simply buying all liquid gap-ups."
-    r = lambda x: round(float(x), 3) if x == x else None
+    r = lambda x: round(float(x), 3) if math.isfinite(float(x)) else None
     summary = {"valid_days": n, "days": n, "avg_baseline_%": r(daily["baseline_%"].mean()),
                "avg_picks_%": r(daily["picks_%"].mean()), "avg_diff_%": r(diff.mean()),
                "median_diff_%": r(diff.median()), "ci95_diff_%": (r(ci[0]), r(ci[1])),
-               "t_stat": round(t, 2) if t == t else None,
+               "t_stat": round(t, 2) if math.isfinite(t) else None,
                "first_half_diff_%": r(first), "second_half_diff_%": r(second),
                "days_picks_beat_baseline": int((diff > 0).sum()),
                "entry": entry, "exit": exit_, "top_n": top_n, "min_gap_%": min_gap_pct, "verdict": verdict}
