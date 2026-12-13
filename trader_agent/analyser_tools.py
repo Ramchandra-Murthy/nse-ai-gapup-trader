@@ -6,6 +6,7 @@ Every tool is read-only (analysis only). Nothing here places an order or changes
 from __future__ import annotations
 
 from datetime import datetime
+import math
 from pathlib import Path
 from typing import List
 
@@ -45,7 +46,7 @@ def model_auc(cfg: Config):
     """Hold-out AUC saved by `train`, or None."""
     model = load_model(cfg)
     auc = (getattr(model, "holdout", None) or {}).get("auc") if model is not None else None
-    return None if auc is None or auc != auc else float(auc)
+    return float(auc) if auc is not None and math.isfinite(float(auc)) else None
 
 
 def build_tools(cfg: Config) -> List:
