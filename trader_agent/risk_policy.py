@@ -37,7 +37,7 @@ class RiskPolicy:
     def validate(self) -> "RiskPolicy":
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and (v < 0 or v != v):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and (v < 0 or not math.isfinite(float(v))):
                 raise ValueError(f"risk policy: {f.name} must be >= 0 (got {v})")
         if self.capital <= 0 or self.max_risk_per_trade <= 0 or self.max_trades_per_day < 1:
             raise ValueError("risk policy: capital, max_risk_per_trade and max_trades_per_day must be positive")
