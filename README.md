@@ -132,6 +132,34 @@ The dashboard also shows a **model quality** banner built from the hold-out AUC 
 (under 0.55 = WEAK: use the page as a screener, not as a signal). In `backtest`, `hit_rate_%` now counts only
 days on which a trade happened; `active_days` and `exposure_%` show how often the strategy trades at all.
 
+## AI research agent (`trader_agent`)
+
+An LLM analyst that sits on top of this analyser. It reads your scans, the model's quality, your signal track record and
+your recorded snapshots, then writes a short briefing. **Analysis only: it never places orders.**
+
+```bash
+pip install -r requirements-agent.txt                 # litellm, pydantic, python-dotenv, tavily-python
+copy .env.example .env     # Windows  (Mac/Linux: cp)   then put MODEL and your API key in .env (never commit it)
+python -m trader_agent brief                          # morning briefing -> data/briefings/<date>.md
+python -m trader_agent chat                           # ask it things; it uses the same tools
+python -m trader_agent edge --entry 09:45             # no LLM: do the model's top picks beat ALL liquid gap-ups?
+python -m trader_agent paper backfill --days 30       # ORB+VWAP paper-trading replay (simulation); also run|sweep|stats|review
+```
+
+What makes it more than a chatbot:
+
+* **Workflow, not guesswork:** memory -> model quality -> latest scan -> market breadth -> signal track record -> edge study -> per-pick stats/news.
+* **Hard guardrails in code:** if the model's hold-out AUC is below 0.55 (or unknown) the briefing's confidence is forced to LOW,
+  whatever the LLM wrote.
+* **Grounding check:** every number in the answer must appear in a tool output; otherwise the agent is sent back to fix or drop it,
+  and anything still unsupported is flagged in the report.
+* **Staleness awareness:** scans from an earlier day are labelled STALE.
+* **Evidence-based about the scanner itself:** `edge` compares the model's top-N picks with buying all liquid gap-ups, net of costs,
+  per recorded day (needs the dashboard's snapshots; under 20 days is anecdotal).
+* **Memory:** flagged names and notes are kept in `data/agent_memory.json` for next time.
+
+Offline tests (no internet, no API key): `python -m unittest discover -s tests -v`.
+
 ## Read this before trusting any number
 
 * **Gap-ups are not free money.** Many fade after the open. The model's job is to separate the ones that
