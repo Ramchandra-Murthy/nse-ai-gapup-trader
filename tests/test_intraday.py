@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
 
 from nse_ai_trader.config import IST, Config
-from nse_ai_trader.intraday import (IntradayConfig, IntradayDesk, evaluate_symbol, plan_long, scorecard, to_5m)
+from nse_ai_trader.intraday import (IntradayConfig, IntradayDesk, _append_rows, evaluate_symbol, plan_long, scorecard,
+                                    to_5m)
 
 DAY = date(2026, 12, 10)  # a Thursday
 COLS = ["Open", "High", "Low", "Close", "Volume"]
@@ -210,6 +211,69 @@ class T(unittest.TestCase):
         self.assertEqual(out["status"], "closed")
         self.assertEqual(desk.trades_taken, 0)
 
+    # ------------------------------------------------------------- v2: realistic fills, net P&L, logs
+    def test_fill_never_below_signal_close(self):
+        pulled_back = candles(ORB_UP + [(100.8, 100.85, 100.5, 100.55, 3000)])        # forming candle is below the 100.80 signal close
+        r = evaluate_symbol("AAA.NS", pulled_back, at(9, 36), ICFG, CTX)
+        self.assertEqual(r["status"], "BUY", r["reason"])
+        self.assertGreaterEqual(r["entry"], 100.8 * (1 + ICFG.slippage_bps / 1e4) - 1e-9)
+        live = evaluate_symbol("AAA.NS", pulled_back, at(9, 36), IntradayConfig(fill_mode="live"), CTX)
+        self.assertLess(live["entry"], r["entry"])                                      # old behaviour is still selectable
+
+    def test_open_pnl_is_after_costs_and_journal_is_versioned(self):
+        b1 = {"AAA.NS": candles([(100.9, 103.5, 100.9, 103.4, 500)], step=1, start=(9, 38))}
+        _, desk = self._desk(self._setup_bars("AAA.NS"), b1)
+        out = desk.update(self._full("AAA.NS"), at(9, 36), force=True)
+        pos = out["positions"][0]
+        self.assertLess(pos["unrealized"], pos["unrealized_gross"])                     # costs + exit slippage deducted
+        self.assertAlmostEqual(out["day"]["net"], out["day"]["unrealized"] + out["day"]["realized"], places=1)
+        desk.update(self._full("AAA.NS"), at(9, 40), force=True)
+        self.assertEqual(desk.closed[0]["rules_version"], "2")
+
+    def test_frozen_quote_is_not_trusted(self):
+        flat = candles(OR + [(100.3, 100.45, 100.2, 100.4, 10000)])                     # near the range high: WATCH
+        _, desk = self._desk({"AAA.NS": flat}, frozen_min=4.0)
+        first = desk.update(self._full("AAA.NS"), at(9, 36), force=True)["setups"][0]
+        self.assertEqual(first["status"], "WATCH", first["reason"])
+        later = desk.update(self._full("AAA.NS"), at(9, 41), force=True)["setups"][0]   # same price and volume 5 min later
+        self.assertEqual(later["status"], "STALE")
+        self.assertIn("frozen", later["reason"])
+
+    def test_every_evaluated_stock_is_shown(self):
+        down = candles(OR + [(99.0, 99.1, 97.9, 98.0, 5000)])
+        syms = [f"S{i:02d}.NS" for i in range(15)]
+        _, desk = self._desk({s: down for s in syms})
+        out = desk.update(self._full(*syms), at(9, 36), force=True)
+        self.assertEqual(len(out["setups"]), 15)                                        # no 10-row cap on SKIP rows
+
+    def test_discovery_shadow_and_blocked_logs_survive_restart(self):
+        cfg, desk = self._desk(self._setup_bars("A.NS", "B.NS", "C.NS"), {})
+        out = desk.update(self._full("A.NS", "B.NS", "C.NS"), at(9, 36), force=True)
+        self.assertEqual(len(out["blocked"]), 1)
+        disc = pd.read_csv(cfg.journal_dir / f"intraday_discovery_{DAY}.csv")
+        self.assertEqual(set(disc["symbol"]), {"A.NS", "B.NS", "C.NS"})
+        self.assertAlmostEqual(float(disc["lag_min"].iloc[0]), 1.0)                     # 09:30 candle closed 09:35, seen 09:36
+        shadow = pd.read_csv(cfg.journal_dir / f"intraday_shadow_{DAY}.csv")
+        self.assertEqual(len(shadow), 3)
+        self.assertEqual(sorted(shadow["result"]), ["BLOCKED", "ENTERED", "ENTERED"])
+        self.assertEqual(sorted(shadow["rank_in_cycle"]), [1, 2, 3])
+        desk2 = IntradayDesk(cfg, FakeProv(self._setup_bars("A.NS", "B.NS", "C.NS"), {}), IntradayConfig())
+        out2 = desk2.update(self._full("A.NS", "B.NS", "C.NS"), at(9, 37), force=True)
+        self.assertEqual(len(out2["blocked"]), 1)                                       # blocked list restored, not duplicated
+        disc2 = pd.read_csv(cfg.journal_dir / f"intraday_discovery_{DAY}.csv")
+        self.assertEqual(int(((disc2["symbol"] == "A.NS") & (disc2["status"] == "ENTERED")).sum()), 1)
+        self.assertEqual(len(pd.read_csv(cfg.journal_dir / f"intraday_shadow_{DAY}.csv")), 3)
+
+    def test_journal_with_old_columns_is_migrated_not_corrupted(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name) / "j.csv"
+        pd.DataFrame([{"symbol": "OLD", "pnl": -8.55}]).to_csv(p, index=False)
+        _append_rows(p, pd.DataFrame([{"symbol": "NEW", "pnl": 5.0, "rules_version": "2"}]))
+        out = pd.read_csv(p)
+        self.assertEqual(list(out["symbol"]), ["OLD", "NEW"])
+        self.assertIn("rules_version", out.columns)
+        self.assertEqual(len(out), 2)
+
     def test_dashboard_exposes_desk_and_journal(self):
         import json, threading, urllib.request
         from http.server import ThreadingHTTPServer
@@ -235,6 +299,10 @@ class T(unittest.TestCase):
             body = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/download/journal.csv", timeout=5).read()
             self.assertIn(b"symbol", body)
             json.loads(urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/scan", timeout=5).read())
+            desk_csv = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/download/desk.csv", timeout=5).read()
+            self.assertIn(b"Symbol,Strategy,Status", desk_csv)                       # labelled columns
+            self.assertIn("quote_age_s", urllib.request.urlopen(
+                f"http://127.0.0.1:{srv.server_address[1]}/download/all.csv", timeout=5).read().decode("utf-8-sig"))
         finally:
             srv.shutdown(); srv.server_close()
 

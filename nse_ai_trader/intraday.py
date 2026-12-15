@@ -64,6 +64,9 @@ class IntradayConfig:
     fresh_bars: int = 2                 # a signal is actionable only within this many candles of forming
     min_rvol: float = 1.2               # candidate filter (dashboard relative volume)
     max_candidates: int = 40
+    fill_mode: str = "signal_close"     # "signal_close": never fill below the signal candle's close; "live": live price
+    frozen_min: float = 5.0             # price AND volume unchanged this long -> quote treated as frozen/stale
+    rules_version: str = "2"            # tagged on every journal row ("1" = before realistic fills)
 
     @property
     def max_position_value(self) -> float:
@@ -124,11 +127,13 @@ def _prior_avg_vol(done: pd.DataFrame, i: int) -> float:
 
 
 # --------------------------------------------------------------------------- sizing + cost gate
-def plan_long(price: float, stops: list[float], icfg: IntradayConfig, position_cap: float, risk_budget: float):
+def plan_long(price: float, stops: list[float], icfg: IntradayConfig, position_cap: float, risk_budget: float,
+              ref_price: float | None = None):
     """Entry/stop/target/qty for a long, or a string saying why not. `stops` are tried in order (tightest sensible
     first is NOT assumed: the first one within max_risk_pct wins)."""
     slip = icfg.slippage_bps / 1e4
-    entry = price * (1 + slip)
+    base = max(price, ref_price) if ref_price else price     # a breakout is never bought below its signal close
+    entry = base * (1 + slip)
     stop, risk_pct = None, float("nan")
     for s in stops:
         if not (s and s < entry):
@@ -189,7 +194,8 @@ def _orb(done, price, icfg, ctx):
     if ext > icfg.max_extension_pct:
         return {"state": "missed", "strategy": "ORB", **info, "bar": when,
                 "reason": f"extended {ext:.2f}% above the range - do not chase"}
-    plan = plan_long(price, [or_low, (or_high + or_low) / 2], icfg, ctx["position_cap"], ctx["risk_budget"])
+    ref = float(done["Close"].iloc[cand]) if icfg.fill_mode == "signal_close" else None
+    plan = plan_long(price, [or_low, (or_high + or_low) / 2], icfg, ctx["position_cap"], ctx["risk_budget"], ref)
     if isinstance(plan, str):
         return {"state": "reject", "strategy": "ORB", **info, "bar": when, "reason": plan}
     return {"state": "buy", "strategy": "ORB", **info, "bar": when, "trigger": or_high, **plan,
@@ -219,7 +225,8 @@ def _vwap_reclaim(done, price, icfg, ctx):
     if ctx["live_pct"] is not None and ctx["live_pct"] <= 0:
         return {"state": "none", "strategy": "VWAP", "bar": when, "reason": "stock is down on the day"}
     dip_low = float(done["Low"].iloc[cand - k:cand + 1].min())
-    plan = plan_long(price, [dip_low], icfg, ctx["position_cap"], ctx["risk_budget"])
+    ref = float(done["Close"].iloc[cand]) if icfg.fill_mode == "signal_close" else None
+    plan = plan_long(price, [dip_low], icfg, ctx["position_cap"], ctx["risk_budget"], ref)
     if isinstance(plan, str):
         return {"state": "reject", "strategy": "VWAP", "bar": when, "reason": plan}
     return {"state": "buy", "strategy": "VWAP", "bar": when, "vwap": float(last["vwap"]), **plan,
@@ -234,7 +241,7 @@ def evaluate_symbol(sym: str, raw: pd.DataFrame | None, now: datetime, icfg: Int
     """One row per symbol: status BUY / WATCH / MISSED / SKIP / STALE / WAIT, with the trade plan for BUY."""
     row = {"symbol": sym, "strategy": "", "status": "SKIP", "reason": "", "price": None, "entry": None, "stop": None,
            "target": None, "qty": 0, "risk_rs": None, "cost_rs": None, "trigger": None, "vwap": None,
-           "or_high": None, "or_low": None, "bar": ""}
+           "or_high": None, "or_low": None, "bar": "", "candle_age_min": None, "quote_unchanged_min": None}
     day, ts_now = now.date(), pd.Timestamp(now)
     b = to_5m(raw, day)
     if b.empty:
@@ -242,6 +249,7 @@ def evaluate_symbol(sym: str, raw: pd.DataFrame | None, now: datetime, icfg: Int
         return row
     row["price"] = float(b["Close"].iloc[-1])
     age = (ts_now - b.index[-1]).total_seconds() / 60
+    row["candle_age_min"] = round(age, 1)
     if age > icfg.max_stale_min:
         row.update(status="STALE", reason=f"latest candle is {age:.0f} min old - data not trusted")
         return row
@@ -308,9 +316,46 @@ def _num(v):
     return None if math.isnan(f) or math.isinf(f) else round(f, 2)
 
 
+def _append_rows(path: Path, df: pd.DataFrame) -> None:
+    """Append rows to a CSV; if the file exists with different columns (older version) rewrite it with the union."""
+    if path.exists():
+        try:
+            old = pd.read_csv(path)
+        except Exception:
+            old = None
+        if old is not None and list(old.columns) != list(df.columns):
+            cols = list(df.columns) + [c for c in old.columns if c not in df.columns]
+            pd.concat([old, df], ignore_index=True).reindex(columns=cols).to_csv(path, index=False)
+            return
+    df.to_csv(path, mode="a", header=not path.exists(), index=False)
+
+
+def quality_score(row: dict, icfg: IntradayConfig) -> float:
+    """SHADOW-ONLY ranking of valid setups (never used to pick trades): relative volume, tight stop, strength.
+    An unvalidated guess - the shadow log exists so it can be compared with what was actually taken."""
+    entry, stop = row.get("entry"), row.get("stop")
+    risk_pct = (entry - stop) / entry * 100 if entry and stop else icfg.max_risk_pct
+    rv = min(float(row.get("rvol") or 0), 5.0) / 5.0
+    tight = max(0.0, 1 - risk_pct / icfg.max_risk_pct)
+    strength = min(max(float(row.get("live_pct") or 0), 0.0), 10.0) / 10.0
+    return round(0.5 * rv + 0.3 * tight + 0.2 * strength, 3)
+
+
+DISCOVERY_COLS = ["time", "symbol", "status", "strategy", "signal_bar", "signal_close_time", "lag_min", "price",
+                  "candle_age_min", "live_pct", "rvol", "trigger", "reason"]
+SHADOW_COLS = ["time", "symbol", "strategy", "signal_bar", "entry", "stop", "target", "qty", "risk_rs", "risk_pct",
+               "rvol", "live_pct", "score", "rank_in_cycle", "slots_left", "result"]
+SETUP_CSV_COLS = [("symbol", "Symbol"), ("strategy", "Strategy"), ("status", "Status"), ("price", "Price"),
+                  ("entry", "Entry"), ("stop", "Stop"), ("target", "Target"), ("qty", "Qty"),
+                  ("risk_rs", "Max loss Rs"), ("cost_rs", "Costs Rs"), ("or_high", "Range high"),
+                  ("or_low", "Range low"), ("vwap", "VWAP"), ("rvol", "Rel volume"), ("live_pct", "Day % vs prev close"),
+                  ("candle_age_min", "Candle age min"), ("quote_unchanged_min", "Quote unchanged min"),
+                  ("reason", "Why")]
+
+
 class IntradayDesk:
     JOURNAL_COLS = ["symbol", "strategy", "qty", "entry", "exit", "stop", "target", "entry_time", "exit_time",
-                    "reason", "planned_risk", "charges", "pnl", "r_multiple"]
+                    "reason", "planned_risk", "charges", "pnl", "r_multiple", "rules_version"]
 
     def __init__(self, cfg: Config, provider, icfg: IntradayConfig | None = None):
         self.cfg, self.provider = cfg, provider
@@ -318,6 +363,7 @@ class IntradayDesk:
         self.day = None
         self._reset()
         self._last_run = 0.0
+        self._quotes: dict[str, tuple] = {}
         self.payload: dict = {"status": "idle", "setups": [], "positions": [], "closed": []}
 
     # ---- state
@@ -330,6 +376,9 @@ class IntradayDesk:
         self.halted = False
         self.halt_reason = ""
         self.marks: dict[str, float] = {}
+        self.blocked: list[dict] = []
+        self._seen_status: set[tuple] = set()
+        self._shadow_seen: set[tuple] = set()
 
     def _state_path(self, day) -> Path:
         return self.cfg.journal_dir / f"intraday_state_{day}.json"
@@ -337,12 +386,24 @@ class IntradayDesk:
     def _journal_path(self, day) -> Path:
         return self.cfg.journal_dir / f"intraday_trades_{day}.csv"
 
+    def _log_path(self, kind: str, day) -> Path:
+        return self.cfg.journal_dir / f"intraday_{kind}_{day}.csv"
+
+    def _log(self, kind: str, cols: list[str], rows: list[dict]) -> None:
+        if not rows:
+            return
+        try:
+            self.cfg.ensure_dirs()
+            _append_rows(self._log_path(kind, self.day), pd.DataFrame(rows).reindex(columns=cols))
+        except Exception as exc:                      # logging must never break trading
+            log.warning("could not write %s log: %s", kind, exc)
+
     def _save(self):
         self.cfg.ensure_dirs()
         self._state_path(self.day).write_text(json.dumps({
             "positions": self.positions, "closed": self.closed, "taken": sorted(self.taken),
             "trades_taken": self.trades_taken, "realized": self.realized, "halted": self.halted,
-            "halt_reason": self.halt_reason}))
+            "halt_reason": self.halt_reason, "blocked": self.blocked}))
 
     def _load(self, day):
         self.day = day
@@ -354,13 +415,35 @@ class IntradayDesk:
                 self.positions, self.closed = s["positions"], s["closed"]
                 self.taken, self.trades_taken = set(s["taken"]), s["trades_taken"]
                 self.realized, self.halted, self.halt_reason = s["realized"], s["halted"], s["halt_reason"]
+                self.blocked = s.get("blocked", [])
             except Exception as exc:
                 log.warning("could not restore intraday state: %s", exc)
                 self._reset()
+        for kind, store, keys in (("discovery", self._seen_status, ("symbol", "status")),
+                                  ("shadow", self._shadow_seen, ("symbol", "strategy", "signal_bar"))):
+            lp = self._log_path(kind, day)                 # so a restart does not log the same things again
+            if lp.exists():
+                try:
+                    for _, r in pd.read_csv(lp, dtype=str).iterrows():
+                        store.add(tuple(str(r.get(k)) for k in keys))
+                except Exception:
+                    pass
 
     # ---- money
+    def _open_pnl(self, sym: str, p: dict) -> tuple[float, float]:
+        """(gross, net) P&L of an open position if closed now. Net includes exit slippage and statutory charges."""
+        mark = self.marks.get(sym, p["entry"])
+        fill = mark * (1 - self.icfg.slippage_bps / 1e4)
+        gross = (mark - p["entry"]) * p["qty"]
+        net = (fill - p["entry"]) * p["qty"] - indian_costs(p["entry"] * p["qty"], fill * p["qty"])
+        return gross, net
+
     def unrealized(self) -> float:
-        return sum((self.marks.get(s, p["entry"]) - p["entry"]) * p["qty"] for s, p in self.positions.items())
+        """Open P&L after estimated exit costs."""
+        return sum(self._open_pnl(s, p)[1] for s, p in self.positions.items())
+
+    def unrealized_gross(self) -> float:
+        return sum(self._open_pnl(s, p)[0] for s, p in self.positions.items())
 
     def day_net(self) -> float:
         return self.realized + self.unrealized()
@@ -379,7 +462,8 @@ class IntradayDesk:
         self.positions[row["symbol"]] = {
             "symbol": row["symbol"], "strategy": row["strategy"], "qty": int(row["qty"]), "entry": row["entry"],
             "stop": row["stop"], "initial_stop": row["stop"], "target": row["target"], "risk_rs": row["risk_rs"],
-            "entry_time": now.isoformat(timespec="seconds"), "be_moved": False}
+            "entry_time": now.isoformat(timespec="seconds"), "be_moved": False,
+            "rules_version": self.icfg.rules_version}
         self.taken.add(row["symbol"])
         self.trades_taken += 1
         self.marks[row["symbol"]] = row["price"]
@@ -395,13 +479,13 @@ class IntradayDesk:
                "exit": round(fill, 2), "stop": round(pos["initial_stop"], 2), "target": round(pos["target"], 2),
                "entry_time": pos["entry_time"], "exit_time": ts.isoformat(timespec="seconds"), "reason": reason,
                "planned_risk": round(pos["risk_rs"], 2), "charges": round(charges, 2), "pnl": round(pnl, 2),
-               "r_multiple": round(pnl / pos["risk_rs"], 2) if pos["risk_rs"] else 0.0}
+               "r_multiple": round(pnl / pos["risk_rs"], 2) if pos["risk_rs"] else 0.0,
+               "rules_version": pos.get("rules_version", "1")}
         self.closed.append(rec)
         self.realized += pnl
         self.marks.pop(sym, None)
         self.cfg.ensure_dirs()
-        p = self._journal_path(self.day)
-        pd.DataFrame([rec])[self.JOURNAL_COLS].to_csv(p, mode="a", header=not p.exists(), index=False)
+        _append_rows(self._journal_path(self.day), pd.DataFrame([rec])[self.JOURNAL_COLS])
 
     def _manage(self, bars1: dict, now: datetime):
         for sym, pos in list(self.positions.items()):
@@ -462,7 +546,14 @@ class IntradayDesk:
                 row = evaluate_symbol(sym, bars5.get(sym), now, self.icfg, self._ctx(lp.get(sym)))
                 row["rvol"] = rv.get(sym)
                 row["live_pct"] = lp.get(sym)
+                row["quote_unchanged_min"] = self._unchanged_min(sym, bars5.get(sym), now)
+                if (row["quote_unchanged_min"] or 0) >= self.icfg.frozen_min and row["status"] in ("BUY", "WATCH"):
+                    row["status"] = "STALE"
+                    row["reason"] = (f"price and volume unchanged for {row['quote_unchanged_min']:.0f} min - quote may "
+                                     f"be frozen, not trusted ({row['reason']})")
                 setups.append(row)
+            buys = [dict(r) for r in setups if r["status"] == "BUY"]
+            slots_left = max(0, self.icfg.max_trades_per_day - self.trades_taken)
             for row in sorted((r for r in setups if r["status"] == "BUY"), key=lambda r: -(r.get("rvol") or 0)):
                 block = ("HALTED: " + self.halt_reason if self.halted else
                          "already traded this symbol today" if row["symbol"] in self.taken else
@@ -470,6 +561,13 @@ class IntradayDesk:
                          if self.trades_taken >= self.icfg.max_trades_per_day else "")
                 if block:
                     row["status"], row["reason"] = "BLOCKED", f"{block} (setup was valid: {row['reason']})"
+                    if row["symbol"] not in self.taken and not any(
+                            b["symbol"] == row["symbol"] and b["strategy"] == row["strategy"] for b in self.blocked):
+                        self.blocked.append({"symbol": row["symbol"], "strategy": row["strategy"],
+                                             "time": now.strftime("%H:%M"), "bar": row.get("bar", ""),
+                                             "entry": _num(row.get("entry")), "stop": _num(row.get("stop")),
+                                             "target": _num(row.get("target")), "qty": row.get("qty"),
+                                             "why": block})
                 else:
                     ctx = self._ctx(row.get("live_pct"))                 # sizing may have changed after an entry
                     fresh = evaluate_symbol(row["symbol"], bars5.get(row["symbol"]), now, self.icfg, ctx)
@@ -479,6 +577,7 @@ class IntradayDesk:
                         self._open(row, now)
                         row["status"] = "ENTERED"
                         row["reason"] += " | paper entry taken"
+            self._write_logs(setups, buys, slots_left, now)
             for s in held:                                                # held names with no mark yet
                 if s in self.positions and s not in self.marks:
                     r = next((x for x in setups if x["symbol"] == s), None)
@@ -491,26 +590,87 @@ class IntradayDesk:
         self.payload = self._payload(now, setups, "ok", notes)
         return self.payload
 
+    def _unchanged_min(self, sym: str, raw, now: datetime):
+        """Minutes for which the latest price AND today's cumulative volume have not changed (None if unknown)."""
+        b = to_5m(raw, now.date())
+        if b.empty:
+            return None
+        sig = (round(float(b["Close"].iloc[-1]), 4), float(b["Volume"].sum()))
+        prev = self._quotes.get(sym)
+        since = prev[1] if prev and prev[0] == sig else now
+        self._quotes[sym] = (sig, since)
+        return round((now - since).total_seconds() / 60, 1)
+
+    def _write_logs(self, setups: list[dict], buys: list[dict], slots_left: int, now: datetime) -> None:
+        """Discovery log (when was each stock / status first seen, and how late versus its signal candle) and the
+        shadow ranking log (what a quality ranking would have preferred over first-come-first-served)."""
+        stamp = now.strftime("%H:%M:%S")
+        disc = []
+        for r in setups:
+            key = (r["symbol"], r["status"])
+            if key in self._seen_status:
+                continue
+            self._seen_status.add(key)
+            lag, sig_close = None, ""
+            if r.get("bar"):
+                try:
+                    h, m = map(int, str(r["bar"]).split(":"))
+                    sc = datetime.combine(now.date(), time(h, m), tzinfo=IST) + BAR
+                    sig_close, lag = sc.strftime("%H:%M"), round((now - sc).total_seconds() / 60, 1)
+                except ValueError:
+                    pass
+            disc.append({"time": stamp, "symbol": r["symbol"], "status": r["status"], "strategy": r.get("strategy"),
+                         "signal_bar": r.get("bar"), "signal_close_time": sig_close, "lag_min": lag,
+                         "price": _num(r.get("price")), "candle_age_min": r.get("candle_age_min"),
+                         "live_pct": _num(r.get("live_pct")), "rvol": _num(r.get("rvol")),
+                         "trigger": _num(r.get("trigger")), "reason": r.get("reason")})
+        self._log("discovery", DISCOVERY_COLS, disc)
+
+        if buys:
+            result = {r["symbol"]: r["status"] for r in setups}
+            ranked = sorted(buys, key=lambda r: -quality_score(r, self.icfg))
+            sh = []
+            for rank, r in enumerate(ranked, 1):
+                key = (r["symbol"], r["strategy"], str(r.get("bar")))
+                if key in self._shadow_seen:
+                    continue
+                self._shadow_seen.add(key)
+                rp = (r["entry"] - r["stop"]) / r["entry"] * 100
+                sh.append({"time": stamp, "symbol": r["symbol"], "strategy": r["strategy"], "signal_bar": r.get("bar"),
+                           "entry": _num(r["entry"]), "stop": _num(r["stop"]), "target": _num(r["target"]),
+                           "qty": r["qty"], "risk_rs": _num(r["risk_rs"]), "risk_pct": round(rp, 2),
+                           "rvol": _num(r.get("rvol")), "live_pct": _num(r.get("live_pct")),
+                           "score": quality_score(r, self.icfg), "rank_in_cycle": rank, "slots_left": slots_left,
+                           "result": result.get(r["symbol"], "")})
+            self._log("shadow", SHADOW_COLS, sh)
+
+    def setups_csv(self) -> str:
+        rows = self.payload.get("setups") or []
+        out = pd.DataFrame(rows).reindex(columns=[k for k, _ in SETUP_CSV_COLS])
+        out.columns = [h for _, h in SETUP_CSV_COLS]
+        return out.to_csv(index=False)
+
     def _payload(self, now, setups, status, notes) -> dict:
         rows = sorted(setups, key=lambda r: (STATUS_ORDER.get(r["status"], 9), -(r.get("rvol") or 0)))
-        keep = [r for r in rows if r["status"] in SHOWN]
-        keep += [r for r in rows if r["status"] not in SHOWN][:10]
+        keep = rows                                                    # everything evaluated, nothing hidden
         positions = []
         for s, p in self.positions.items():
             m = self.marks.get(s, p["entry"])
+            gross, net = self._open_pnl(s, p)
             positions.append({**{k: _num(v) if isinstance(v, float) else v for k, v in p.items()},
-                              "now": _num(m), "unrealized": _num((m - p["entry"]) * p["qty"])})
+                              "now": _num(m), "unrealized": _num(net), "unrealized_gross": _num(gross)})
         i = self.icfg
         return {"status": status, "asof": now.strftime("%H:%M:%S"), "mode": "PAPER",
                 "limits": {"capital": i.capital, "max_risk_per_trade": i.max_risk_per_trade,
                            "daily_loss_limit": i.daily_loss_limit, "max_trades_per_day": i.max_trades_per_day,
                            "last_entry": i.last_entry.strftime("%H:%M"), "square_off": i.square_off.strftime("%H:%M")},
                 "day": {"realized": _num(self.realized), "unrealized": _num(self.unrealized()),
-                        "net": _num(self.day_net()), "trades_taken": self.trades_taken, "halted": self.halted,
+                        "unrealized_gross": _num(self.unrealized_gross()), "net": _num(self.day_net()), "trades_taken": self.trades_taken, "halted": self.halted,
                         "halt_reason": self.halt_reason},
                 "setups": [{k: (_num(v) if isinstance(v, (float, np.floating)) else v) for k, v in r.items()}
                            for r in keep],
-                "positions": positions, "closed": self.closed, "notes": notes,
+                "positions": positions, "closed": self.closed, "blocked": self.blocked, "notes": notes,
+                "rules_version": i.rules_version,
                 "scorecard": scorecard(self.cfg.journal_dir)}
 
     def journal_csv(self) -> str:

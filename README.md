@@ -168,4 +168,17 @@ be under 0.25R. Override any of them in `data/intraday_params.json`, for example
 
 A **paper engine** takes fresh BUY setups under those limits, manages stop / target / break-even on 1-minute candles and
 writes every trade to `data/journal/intraday_trades_<date>.csv` (also downloadable from the page). It is restart-safe.
+
+**Rules version 2 (paper record is tagged `rules_version`; earlier trades count as version 1)**
+- Realistic fills: a breakout is never bought below its signal candle's close (`fill_mode`, set `"live"` for the old
+  behaviour). Stops, targets, breakeven, the no-chasing limit and all risk limits are unchanged.
+- Today's P&L, open P&L and the positions table are after estimated charges and exit slippage.
+- Frozen quotes: a BUY/WATCH whose price and volume have not changed for `frozen_min` (5) minutes becomes STALE.
+- Every evaluated stock is listed, and valid setups that were blocked by the trade limit stay in a "blocked today" table.
+- "Download desk table CSV" gives the table with column headings (`/download/desk.csv`); the All-stocks table and CSV
+  have a quote-age column (seconds since that stock's quote was last downloaded).
+- Research logs (written next to the journal, nothing is traded on them):
+  `intraday_discovery_<date>.csv` (when each stock and status was first seen and how many minutes after its signal
+  candle closed) and `intraday_shadow_<date>.csv` (every valid setup with a quality score and its rank, to compare
+  with what first-come-first-served actually took; the score is an unvalidated guess).
 **It never places real orders**, and the rules are not proven: judge them on the paper scorecard over 20+ days.
