@@ -182,3 +182,25 @@ writes every trade to `data/journal/intraday_trades_<date>.csv` (also downloadab
   candle closed) and `intraday_shadow_<date>.csv` (every valid setup with a quality score and its rank, to compare
   with what first-come-first-served actually took; the score is an unvalidated guess).
 **It never places real orders**, and the rules are not proven: judge them on the paper scorecard over 20+ days.
+
+
+## Streamlit version (optional)
+
+The same scanner and paper-trading Day-trade desk, shown as a Streamlit page:
+
+```
+python -m pip install -r requirements.txt -r requirements-streamlit.txt
+streamlit run streamlit_app.py
+```
+
+It runs the scanner in the Streamlit process and refreshes every 10 seconds. Optional environment variables:
+`SCANNER_DATA_DIR` (default `data`), `SCANNER_EXCHANGE` (`BOTH`/`NSE`/`BSE`), `SCANNER_REFRESH` (seconds, default 30),
+`SCANNER_DEMO=1` (offline fake data). Train the model first (`python -m nse_ai_trader train`). Notes:
+- Paper trading only; no real orders are ever placed.
+- Run only ONE of the two front-ends at a time on the same `data` folder (the classic dashboard or Streamlit), because
+  both would write the same paper journal.
+- Hosted platforms (e.g. Streamlit Community Cloud) have temporary disks: the price history cache, the trained model
+  and the paper journal would be lost on every restart, and the first run downloads a lot of data. Running it on your
+  own computer is the supported way.
+- The Streamlit page was written without being able to run Streamlit itself; its data layer is unit-tested
+  (`tests/test_streamlit_views.py`), the page itself was only smoke-tested against a stub.
