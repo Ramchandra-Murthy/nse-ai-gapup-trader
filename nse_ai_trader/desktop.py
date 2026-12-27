@@ -4,6 +4,7 @@ This is a thin UI over the existing CLI/backend. It does not place broker orders
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -18,7 +19,6 @@ DESKTOP_PARAMS = {
     "max_position_pct": 0.50,
     "daily_loss_limit": 0.02,
     "target_r": 2.0,
-    "square_off": "15:15:00",
 }
 
 
@@ -38,7 +38,7 @@ class TradingDesktop(App):
 
         Config().ensure_dirs()
         self._params_path.write_text(
-            __import__("json").dumps(DESKTOP_PARAMS, indent=2), encoding="utf-8"
+            json.dumps(DESKTOP_PARAMS, indent=2), encoding="utf-8"
         )
 
         content = Container(width=74, height=20)
