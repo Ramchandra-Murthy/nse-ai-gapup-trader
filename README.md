@@ -8,7 +8,8 @@ the signals with risk controls. Data: **yfinance** (`.NS` = NSE, `.BO` = BSE).
 
 ```bash
 pip install -r requirements.txt
-python -m nse_ai_trader desktop              # launch the RunTUI desktop workstation (paper only)\npython -m nse_ai_trader doctor               # RUN THIS FIRST: checks Yahoo / NSE / BSE access, packages, folders
+python -m nse_ai_trader desktop              # launch the RunTUI desktop workstation (paper only)
+python -m nse_ai_trader doctor               # RUN THIS FIRST: checks Yahoo / NSE / BSE access, packages, folders
 python -m nse_ai_trader universe --fetch      # download ALL NSE stocks + BSE-only stocks (names included); done automatically on first run
 python -m nse_ai_trader update                # append latest daily bars to the local store (run after close)
 python -m nse_ai_trader train                 # fit the model; prints hold-out AUC, precision/recall, confusion counts
@@ -29,7 +30,8 @@ python -m nse_ai_trader --synthetic scan      # offline demo with fake data
 python -m unittest discover -s tests -v       # offline tests
 ```
 
-> **Windows:** keep the project in your user folder (e.g. `C:\\Users\\<you>\\nse-ai-gapup-trader`), not in
+> **Windows:** keep the project in your user folder (e.g. `C:\\Users\\<you>\
+se-ai-gapup-trader`), not in
 > `C:\\Windows\\system32`. If the full stock list cannot be downloaded the program prints a boxed warning and scans only
 > ~100 large caps; `doctor` shows why.
 > Renamed or delisted tickers (for example `TATAMOTORS` became `TMPV` after the October 2025 demerger) are skipped
