@@ -8,7 +8,7 @@ the signals with risk controls. Data: **yfinance** (`.NS` = NSE, `.BO` = BSE).
 
 ```bash
 pip install -r requirements.txt
-python -m nse_ai_trader doctor               # RUN THIS FIRST: checks Yahoo / NSE / BSE access, packages, folders
+python -m nse_ai_trader desktop              # launch the RunTUI desktop workstation (paper only)\npython -m nse_ai_trader doctor               # RUN THIS FIRST: checks Yahoo / NSE / BSE access, packages, folders
 python -m nse_ai_trader universe --fetch      # download ALL NSE stocks + BSE-only stocks (names included); done automatically on first run
 python -m nse_ai_trader update                # append latest daily bars to the local store (run after close)
 python -m nse_ai_trader train                 # fit the model; prints hold-out AUC, precision/recall, confusion counts
