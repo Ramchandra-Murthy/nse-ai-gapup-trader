@@ -6,6 +6,7 @@
   backtest                    walk-forward backtest incl. stop/target variant, profit factor, drawdown
   optimize                    two-stage parameter search with a held-out forward test -> data/best_params.json
   dashboard [--port N]        live web dashboard, whole NSE+BSE market, refreshes every 30s (http://localhost:8000)
+  desktop                     launch the RunTUI desktop workstation (paper/research only)
   snapshots                   what the dashboard has recorded so far (data/snapshots)
   study [--entry 09:30]       test 'wait, then buy gap-ups that hold above the open' etc. on your recorded data
   doctor                      check internet access to Yahoo/NSE/BSE, packages, folders (run this first)
@@ -70,6 +71,7 @@ def main(argv=None) -> None:
     sub.add_parser("train")
     sub.add_parser("optimize")
     d = sub.add_parser("dashboard"); d.add_argument("--port", type=int, default=8000); d.add_argument("--refresh", type=int, default=30)
+    sub.add_parser("desktop", help="launch the RunTUI desktop workstation")
     d.add_argument("--hot", type=int, help="top movers re-fetched every cycle (default 250)")
     d.add_argument("--slice", type=int, help="rest of market refreshed in slices of this size (default 500)")
     sub.add_parser("doctor")
@@ -102,7 +104,11 @@ def main(argv=None) -> None:
     from . import __version__
     print(f"nse_ai_trader {__version__} | exchange={cfg.exchange} | {len(universe)} symbols in universe")
 
-    if args.cmd == "universe":
+    if args.cmd == "desktop":
+        from .desktop import main as desktop_main
+        desktop_main()
+
+    elif args.cmd == "universe":
         if args.fetch:
             print("Downloaded:", fetch_universe(cfg))
             universe = load_universe(cfg)
